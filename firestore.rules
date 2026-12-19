@@ -16,8 +16,36 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isValidEmailKey(emailId) {
+      return emailId is string
+        && emailId.size() >= 5
+        && emailId.size() <= 128
+        && emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    // Bootstrapped admins (strictly requires verified email)
+    function isAdmin() {
+      return isVerified()
+        && request.auth.token.email is string
+        && (
+          request.auth.token.email.lower() == 'trantienduat98@gmail.com'
+          || request.auth.token.email.lower() == 'trantienduat98extra@gmail.com'
+        );
+    }
+
+    // Private workspace gate: only bootstrapped admins or emails explicitly allowlisted by admin
+    function isAllowedMember() {
+      return isAdmin()
+        || (
+          isVerified()
+          && request.auth.token.email is string
+          && isValidEmailKey(request.auth.token.email.lower())
+          && exists(/databases/$(database)/documents/allowedMembers/$(request.auth.token.email.lower()))
+        );
+    }
+
     function isOwner(userId) {
-      return isVerified() && request.auth.uid == userId;
+      return isAllowedMember() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -44,6 +72,20 @@ service cloud.firestore {
 
     function isGroupMember(groupId) {
       return exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+    }
+
+    function isValidAllowedMember(data, emailKey) {
+      return data.keys().hasAll(['email', 'note', 'addedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'note', 'addedBy', 'createdAt'])
+        && data.email is string
+        && data.email == emailKey
+        && isValidEmailKey(data.email)
+        && data.note is string
+        && data.note.size() <= 80
+        && data.addedBy is string
+        && isValidEmailKey(data.addedBy)
+        && data.addedBy == request.auth.token.email.lower()
+        && data.createdAt is timestamp;
     }
 
     function isValidUserProfile(data, userId) {
@@ -381,6 +423,30 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Admin-managed allowlist collection (PII strictly isolated to admin or exact own-email lookup)
+    match /allowedMembers/{emailKey} {
+      allow get: if isValidEmailKey(emailKey)
+        && (
+          isAdmin()
+          || (
+            isVerified()
+            && request.auth.token.email is string
+            && request.auth.token.email.lower() == emailKey
+          )
+        );
+
+      allow list: if isAdmin() && resource.data.email is string;
+
+      allow create: if isAdmin()
+        && isValidEmailKey(emailKey)
+        && isValidAllowedMember(incoming(), emailKey)
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isAdmin() && isValidEmailKey(emailKey);
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -507,17 +573,17 @@ service cloud.firestore {
     }
 
     match /groups/{groupId} {
-      allow get: if isVerified() && isValidCode(groupId);
+      allow get: if isAllowedMember() && isValidCode(groupId);
       allow list: if false;
 
-      allow create: if isVerified()
+      allow create: if isAllowedMember()
         && isValidCode(groupId)
         && isValidStudyGroup(incoming(), groupId)
         && incoming().creatorId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerified()
+      allow update: if isAllowedMember()
         && isValidCode(groupId)
         && isValidStudyGroup(incoming(), groupId)
         && existing().creatorId == request.auth.uid
@@ -527,22 +593,22 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'weeklyGoalXp', 'updatedAt']);
 
-      allow delete: if isVerified()
+      allow delete: if isAllowedMember()
         && isValidCode(groupId)
         && existing().creatorId == request.auth.uid;
 
       match /members/{memberId} {
-        allow get: if isVerified()
+        allow get: if isAllowedMember()
           && isValidCode(groupId)
           && isValidId(memberId)
           && isGroupMember(groupId);
 
-        allow list: if isVerified()
+        allow list: if isAllowedMember()
           && isValidCode(groupId)
           && resource.data.groupId == groupId
           && isGroupMember(groupId);
 
-        allow create: if isVerified()
+        allow create: if isAllowedMember()
           && isValidCode(groupId)
           && isValidId(memberId)
           && memberId == request.auth.uid
@@ -553,7 +619,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/groups/$(groupId));
 
-        allow update: if isVerified()
+        allow update: if isAllowedMember()
           && isValidCode(groupId)
           && isValidId(memberId)
           && isValidGroupMember(incoming(), groupId, memberId)
@@ -581,7 +647,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerified()
+        allow delete: if isAllowedMember()
           && isValidCode(groupId)
           && isValidId(memberId)
           && (
@@ -592,17 +658,17 @@ service cloud.firestore {
     }
 
     match /friendCodes/{friendCode} {
-      // Exact code lookup only (zero PII, no list scraping)
-      allow get: if isVerified() && isValidCode(friendCode);
+      // Exact code lookup only for allowlisted members (zero PII, no list scraping)
+      allow get: if isAllowedMember() && isValidCode(friendCode);
       allow list: if false;
 
-      allow create: if isVerified()
+      allow create: if isAllowedMember()
         && isValidCode(friendCode)
         && isValidFriendCodeCard(incoming(), friendCode)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerified()
+      allow update: if isAllowedMember()
         && isValidCode(friendCode)
         && isValidFriendCodeCard(incoming(), friendCode)
         && existing().uid == request.auth.uid
@@ -623,14 +689,14 @@ service cloud.firestore {
     }
 
     match /friendships/{pairId} {
-      allow get: if isVerified()
+      allow get: if isAllowedMember()
         && isValidId(pairId)
         && request.auth.uid in existing().users;
 
-      allow list: if isVerified()
+      allow list: if isAllowedMember()
         && request.auth.uid in resource.data.users;
 
-      allow create: if isVerified()
+      allow create: if isAllowedMember()
         && isValidId(pairId)
         && isValidFriendship(incoming(), pairId)
         && incoming().requesterId == request.auth.uid
@@ -640,7 +706,7 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/friendCodes/$(incoming().requesterCode))
         && exists(/databases/$(database)/documents/friendCodes/$(incoming().recipientCode));
 
-      allow update: if isVerified()
+      allow update: if isAllowedMember()
         && isValidId(pairId)
         && isValidFriendship(incoming(), pairId)
         && existing().status == 'pending'
@@ -658,7 +724,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
-      allow delete: if isVerified()
+      allow delete: if isAllowedMember()
         && isValidId(pairId)
         && request.auth.uid in existing().users;
     }

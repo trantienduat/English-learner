@@ -360,7 +360,10 @@ export async function scorePronunciationAudio(
   try {
     response = await fetch('/api/pronunciation-score', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({
         targetText,
         clientTranscript,

@@ -1,55 +1,55 @@
 import crypto from 'crypto';
+import cookieParser from 'cookie-parser';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import {
+  clearCookieOptions,
+  createAuthMiddleware,
+  createGoogleOAuthAuthorizationUrl,
+  handleGoogleOAuthCallback,
+  isGoogleOAuthConfigured,
+  SESSION_COOKIE_NAME,
+  type RequestWithAuth,
+} from './auth.ts';
+import { createDatabase, type AppDatabase } from './db.ts';
+import {
+  evaluateTranscriptAgainstTarget,
+  getLocalTtsBaseUrl,
+  getLocalWhisperBaseUrl,
+  probeServiceHealth,
+  synthesizeWithLocalKokoro,
+  transcribeWithLocalWhisper,
+  type PronunciationEvaluation,
+} from './localAi.ts';
 import {
   buildAdminTelemetrySnapshot,
   clearTelemetryErrors,
+  getAdminEmails,
+  isAdminEmail,
   recordClientTelemetryEvent,
   recordPronunciationServerMetric,
   recordTtsMetric,
-  verifyFirebaseAdminBearer,
 } from './telemetry.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '..');
 
-// Writable runtime cache directory (safe even when /app is read-only in Cloud Run)
-const CACHE_ROOT = path.join(os.tmpdir(), 'lingostep-cache');
+const CACHE_ROOT =
+  process.env.TTS_CACHE_DIR ||
+  path.join(process.env.LINGOSTEP_DATA_DIR || os.tmpdir(), 'lingostep-cache');
 const TTS_DISK_DIR = path.join(CACHE_ROOT, 'tts');
 const PATTERN_CACHE_FILE = path.join(CACHE_ROOT, 'pronunciation-patterns.json');
 
 try {
   fs.mkdirSync(TTS_DISK_DIR, { recursive: true });
 } catch {
-  // Fallback to in-memory only if filesystem is read-only
+  // Fallback to in-memory cache only if filesystem is read-only
 }
-
-// Dedicated module-scope clients
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
-
-// Audio TTS requires v1beta
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
 
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/webm',
@@ -60,19 +60,8 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/x-wav',
   'audio/aac',
 ]);
-
-const MAX_AUDIO_BASE64_CHARS = 3_500_000; // ~2.5MB decoded audio
-
-interface CachedPronunciationEval {
-  score: number;
-  transcript: string;
-  feedbackVi: string;
-  words: Array<{
-    word: string;
-    status: 'correct' | 'close' | 'missed';
-    noteVi?: string;
-  }>;
-}
+const EMAIL_PATTERN = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+const MAX_AUDIO_BASE64_CHARS = 3_500_000;
 
 function sanitizeAudioMime(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -102,7 +91,7 @@ function hashTextKey(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-// --- Persistent + In-Memory TTS Cache (supports both Gemini WAV and fallback MP3) ---
+// --- Persistent + In-Memory TTS Cache ---
 interface CachedTtsAudio {
   buffer: Buffer;
   mimeType: 'audio/wav' | 'audio/mpeg';
@@ -126,7 +115,7 @@ function readTtsDiskCache(text: string): CachedTtsAudio | null {
       if (buf.length > 64) return { buffer: buf, mimeType: 'audio/mpeg' };
     }
   } catch {
-    // Ignore disk read errors
+    // Ignore disk cache read errors
   }
   return null;
 }
@@ -137,10 +126,23 @@ function writeTtsDiskCache(text: string, audio: CachedTtsAudio): void {
     const ext = audio.mimeType === 'audio/mpeg' ? 'mp3' : 'wav';
     const filePath = path.join(TTS_DISK_DIR, `${hashTextKey(text)}.${ext}`);
     fs.writeFile(filePath, audio.buffer, () => {
-      // Best-effort async persist
+      // Async best-effort persist
     });
   } catch {
-    // Ignore disk write errors
+    // Ignore disk cache write errors
+  }
+}
+
+function setTtsMemCache(text: string, audio: CachedTtsAudio): void {
+  if (ttsCache.has(text)) {
+    ttsCache.delete(text);
+  }
+  ttsCache.set(text, audio);
+  if (ttsCache.size > MAX_TTS_MEM_ENTRIES) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      ttsCache.delete(oldestKey);
+    }
   }
 }
 
@@ -154,185 +156,23 @@ function countTtsDiskFiles(): number {
   }
 }
 
-export class TtsRateLimitError extends Error {
-  retryAfterSec: number;
-  constructor(retryAfterSec: number, message = 'TTS rate limit exceeded') {
-    super(message);
-    this.name = 'TtsRateLimitError';
-    this.retryAfterSec = retryAfterSec;
-  }
-}
-
-function extractRateLimitRetrySec(err: unknown): number | null {
-  if (err instanceof TtsRateLimitError) {
-    return err.retryAfterSec;
-  }
-  const obj = err as {
-    status?: number;
-    statusCode?: number;
-    headers?: { get?: (k: string) => string | null } | Record<string, string>;
-    message?: string;
-  } | null;
-  const status = obj?.status ?? obj?.statusCode;
-  const msg = String(obj?.message || '');
-  if (status !== 429 && !/\b429\b|rate limit|too_many_requests/i.test(msg)) {
-    return null;
-  }
-
-  let retrySec = 300;
-  try {
-    const hdr = obj?.headers;
-    const rawRetry =
-      hdr && typeof (hdr as { get?: unknown }).get === 'function'
-        ? (hdr as { get: (k: string) => string | null }).get('retry-after')
-        : hdr && typeof hdr === 'object'
-        ? (hdr as Record<string, string>)['retry-after']
-        : null;
-    if (rawRetry) {
-      const parsed = Number.parseInt(rawRetry, 10);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        retrySec = parsed;
-      }
-    }
-  } catch {
-    // Use default retry window
-  }
-  return Math.max(60, Math.min(1800, retrySec));
-}
-
-async function defaultSynthesizeTtsApi(text: string): Promise<Buffer> {
-  const interaction = await audioAi.interactions.create(
-    {
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style:
-                'Clear, friendly American English teacher pronouncing distinctly for beginner learners',
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: 'en-US',
-            voice: 'Kore',
-          },
-        ],
-      },
-      store: false,
-    },
-    { maxRetries: 0, timeout: 6000 }
-  );
-
-  const audio = interaction.output_audio;
-  if (!audio?.data) {
-    throw new Error('TTS model returned no audio data');
-  }
-  return Buffer.from(audio.data, 'base64');
-}
-
-function splitTextForTtsChunks(text: string, maxLen = 175): string[] {
-  if (text.length <= maxLen) return [text];
-  const chunks: string[] = [];
-  let remaining = text.trim();
-  while (remaining.length > maxLen) {
-    const slice = remaining.slice(0, maxLen);
-    let breakIdx = Math.max(
-      slice.lastIndexOf('. '),
-      slice.lastIndexOf('! '),
-      slice.lastIndexOf('? '),
-      slice.lastIndexOf(', '),
-      slice.lastIndexOf('; ')
-    );
-    if (breakIdx < 40) {
-      breakIdx = slice.lastIndexOf(' ');
-    }
-    if (breakIdx < 20) {
-      breakIdx = maxLen;
-    } else {
-      breakIdx += 1;
-    }
-    const piece = remaining.slice(0, breakIdx).trim();
-    if (piece) chunks.push(piece);
-    remaining = remaining.slice(breakIdx).trim();
-  }
-  if (remaining) chunks.push(remaining);
-  return chunks;
-}
-
-async function fetchGoogleTranslateMp3Chunk(chunk: string): Promise<Buffer> {
-  const endpoints = [
-    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en-US&q=${encodeURIComponent(chunk)}`,
-    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${encodeURIComponent(chunk)}`,
-  ];
-
-  let lastErr: Error | null = null;
-  for (const url of endpoints) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const resp = await fetch(url, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          Accept: 'audio/mpeg, audio/*;q=0.9',
-        },
-        signal: controller.signal,
-      });
-      if (!resp.ok) {
-        lastErr = new Error(`Fallback TTS HTTP ${resp.status}`);
-        continue;
-      }
-      const arr = await resp.arrayBuffer();
-      if (arr.byteLength < 64) {
-        lastErr = new Error('Fallback TTS returned empty audio');
-        continue;
-      }
-      return Buffer.from(arr);
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error('Fallback TTS failed');
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastErr || new Error('Fallback TTS unavailable');
-}
-
-async function defaultFallbackSynthesizeMp3(text: string): Promise<Buffer> {
-  const chunks = splitTextForTtsChunks(text, 175);
-  const buffers: Buffer[] = [];
-  for (const chunk of chunks) {
-    buffers.push(await fetchGoogleTranslateMp3Chunk(chunk));
-  }
-  return Buffer.concat(buffers);
-}
-
-// --- Persistent Pronunciation Error-Pattern Cache (targetText + transcript) ---
-const MAX_PATTERN_CACHE = 600;
-const patternCache = new Map<string, CachedPronunciationEval>();
+// --- Pronunciation Pattern Cache ---
+const MAX_PATTERN_CACHE_ENTRIES = 500;
+const pronPatternCache = new Map<string, PronunciationEvaluation>();
 let patternPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
 function loadPatternCacheFromDisk() {
   try {
     if (!fs.existsSync(PATTERN_CACHE_FILE)) return;
     const raw = fs.readFileSync(PATTERN_CACHE_FILE, 'utf8');
-    const entries = JSON.parse(raw) as Array<[string, CachedPronunciationEval]>;
-    if (Array.isArray(entries)) {
-      for (const [k, v] of entries.slice(-MAX_PATTERN_CACHE)) {
-        if (typeof k === 'string' && v && typeof v.score === 'number') {
-          patternCache.set(k, v);
-        }
+    const parsed = JSON.parse(raw) as Record<string, PronunciationEvaluation>;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v.score === 'number' && Array.isArray(v.words)) {
+        pronPatternCache.set(k, v);
       }
     }
   } catch {
-    // Ignore corrupt/missing cache
+    // Ignore corrupt cache file
   }
 }
 
@@ -342,296 +182,523 @@ function schedulePatternCachePersist() {
     patternPersistTimer = null;
     try {
       fs.mkdirSync(CACHE_ROOT, { recursive: true });
-      const serialized = JSON.stringify(Array.from(patternCache.entries()));
-      fs.writeFile(PATTERN_CACHE_FILE, serialized, () => {
+      const obj: Record<string, PronunciationEvaluation> = {};
+      for (const [k, v] of pronPatternCache.entries()) {
+        obj[k] = v;
+      }
+      fs.writeFile(PATTERN_CACHE_FILE, JSON.stringify(obj), () => {
         // Best-effort persist
       });
     } catch {
-      // Ignore write errors
+      // Ignore write failures
     }
   }, 1500);
 }
 
-function setPatternCache(key: string, value: CachedPronunciationEval) {
-  if (patternCache.has(key)) patternCache.delete(key);
-  patternCache.set(key, value);
-  if (patternCache.size > MAX_PATTERN_CACHE) {
-    const oldest = patternCache.keys().next().value;
-    if (oldest !== undefined) patternCache.delete(oldest);
+function setPronPatternCache(
+  targetText: string,
+  transcript: string,
+  result: PronunciationEvaluation
+) {
+  const normTarget = normalizePatternSegment(targetText);
+  const normTrans = normalizePatternSegment(transcript);
+  if (!normTarget || normTrans.length < 2) return;
+  const key = `${normTarget}::${normTrans}`;
+  if (pronPatternCache.has(key)) pronPatternCache.delete(key);
+  pronPatternCache.set(key, result);
+  if (pronPatternCache.size > MAX_PATTERN_CACHE_ENTRIES) {
+    const oldest = pronPatternCache.keys().next().value;
+    if (oldest !== undefined) pronPatternCache.delete(oldest);
   }
   schedulePatternCachePersist();
 }
 
+function lookupPronPatternCache(
+  targetText: string,
+  transcript: string
+): PronunciationEvaluation | null {
+  const normTarget = normalizePatternSegment(targetText);
+  const normTrans = normalizePatternSegment(transcript);
+  if (!normTarget || normTrans.length < 2) return null;
+  return pronPatternCache.get(`${normTarget}::${normTrans}`) ?? null;
+}
+
 loadPatternCacheFromDisk();
-
-// --- Gentle Daily Deep-Check Guard per IP (only counts uncached Gemini calls) ---
-const MAX_DEEP_CHECKS_PER_IP_DAY = 35;
-const ipDailyCounters = new Map<string, { day: string; count: number }>();
-
-function getUtcDayKey(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function checkAndIncrementDeepQuota(ipKey: string): boolean {
-  const today = getUtcDayKey();
-  const prev = ipDailyCounters.get(ipKey);
-  if (!prev || prev.day !== today) {
-    ipDailyCounters.set(ipKey, { day: today, count: 1 });
-    if (ipDailyCounters.size > 2000) {
-      ipDailyCounters.clear();
-    }
-    return true;
-  }
-  if (prev.count >= MAX_DEEP_CHECKS_PER_IP_DAY) {
-    return false;
-  }
-  prev.count += 1;
-  return true;
-}
-
-// --- Lightweight Telemetry Event Rate Guard per IP (prevent log flooding) ---
-const telemetryIpWindow = new Map<string, { minute: number; count: number }>();
-function allowTelemetryEvent(ipKey: string): boolean {
-  const minute = Math.floor(Date.now() / 60000);
-  const prev = telemetryIpWindow.get(ipKey);
-  if (!prev || prev.minute !== minute) {
-    telemetryIpWindow.set(ipKey, { minute, count: 1 });
-    if (telemetryIpWindow.size > 2000) telemetryIpWindow.clear();
-    return true;
-  }
-  if (prev.count >= 120) return false;
-  prev.count += 1;
-  return true;
-}
 
 export interface CreateAppOptions {
   enableVite?: boolean;
-  isolatedForTest?: boolean;
-  ttsSynthesizer?: (text: string) => Promise<Buffer>;
-  fallbackTtsSynthesizer?: ((text: string) => Promise<Buffer>) | null;
-  pronunciationScorer?: (params: {
-    targetText: string;
-    mimeType: string;
-    audioBase64: string;
-  }) => Promise<{ evaluation: CachedPronunciationEval; tokensUsed?: number }>;
-  hasGeminiApiKey?: () => boolean;
+  dbPath?: string;
+  db?: AppDatabase;
+  localTtsUrlOverride?: string;
+  localWhisperUrlOverride?: string;
 }
 
 export async function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const db = options.db || createDatabase(options.dbPath);
+  const auth = createAuthMiddleware(db);
+
+  // Attach db instance for testing & lifecycle hooks
+  app.locals.db = db;
+
   app.set('trust proxy', 1);
+  app.use(cookieParser());
+  app.use(express.json({ limit: '5mb' }));
 
-  const isolated = Boolean(options.isolatedForTest);
-  const localTtsCache = isolated ? new Map<string, CachedTtsAudio>() : ttsCache;
-  const localInFlight = isolated
-    ? new Map<string, Promise<CachedTtsAudio>>()
-    : inFlightTts;
-  const synthFn = options.ttsSynthesizer ?? defaultSynthesizeTtsApi;
-  const fallbackSynthFn =
-    options.fallbackTtsSynthesizer === undefined
-      ? defaultFallbackSynthesizeMp3
-      : options.fallbackTtsSynthesizer;
-  const hasApiKey =
-    options.hasGeminiApiKey ?? (() => Boolean(process.env.GEMINI_API_KEY));
+  // --- Public Health Check ---
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const [ttsStatus, whisperStatus] = await Promise.all([
+      probeServiceHealth(options.localTtsUrlOverride ?? getLocalTtsBaseUrl()),
+      probeServiceHealth(
+        options.localWhisperUrlOverride ?? getLocalWhisperBaseUrl()
+      ),
+    ]);
+    res.json({
+      ok: true,
+      mode: 'self-hosted-sqlite',
+      oauthConfigured: isGoogleOAuthConfigured(),
+      sqlite: db.getHealthStats(),
+      localAi: {
+        kokoroTts: ttsStatus,
+        whisperStt: whisperStatus,
+      },
+    });
+  });
 
-  let ttsCooldownUntilMs = 0;
-  let pronCooldownUntilMs = 0;
-
-  function setLocalTtsMemCache(key: string, value: CachedTtsAudio) {
-    if (localTtsCache.has(key)) localTtsCache.delete(key);
-    localTtsCache.set(key, value);
-    if (localTtsCache.size > MAX_TTS_MEM_ENTRIES) {
-      const oldestKey = localTtsCache.keys().next().value;
-      if (oldestKey !== undefined) localTtsCache.delete(oldestKey);
+  // --- Self-Managed Google OAuth 2.0 Routes ---
+  app.get('/api/auth/url', (req: Request, res: Response) => {
+    const result = createGoogleOAuthAuthorizationUrl(req, res);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
     }
-  }
+    res.json({ url: result.url });
+  });
 
-  async function synthesizeForApp(
-    text: string,
-    cacheOnly: boolean
-  ): Promise<
-    | {
-        hit: true;
-        audio: CachedTtsAudio;
-        source: 'mem_cache' | 'disk_cache' | 'api' | 'fallback_mp3';
-      }
-    | { hit: false; reason: 'cache_miss' }
-  > {
-    const memHit = localTtsCache.get(text);
-    if (memHit) {
-      setLocalTtsMemCache(text, memHit);
-      return { hit: true, audio: memHit, source: 'mem_cache' };
+  app.get('/auth/callback', (req: Request, res: Response) => {
+    void handleGoogleOAuthCallback(db, req, res);
+  });
+  app.get('/auth/callback/', (req: Request, res: Response) => {
+    void handleGoogleOAuthCallback(db, req, res);
+  });
+
+  app.get('/api/auth/me', (req: RequestWithAuth, res: Response) => {
+    const user = auth.resolveSession(req);
+    if (!user) {
+      res.json({
+        authenticated: false,
+        oauthConfigured: isGoogleOAuthConfigured(),
+        user: null,
+      });
+      return;
     }
-
-    if (!isolated) {
-      const diskHit = readTtsDiskCache(text);
-      if (diskHit) {
-        setLocalTtsMemCache(text, diskHit);
-        return { hit: true, audio: diskHit, source: 'disk_cache' };
-      }
-    }
-
-    if (cacheOnly) {
-      return { hit: false, reason: 'cache_miss' };
-    }
-
-    const existing = localInFlight.get(text);
-    if (existing) {
-      return { hit: true, audio: await existing, source: 'mem_cache' };
-    }
-
-    let resolvedSource: 'api' | 'fallback_mp3' = 'api';
-
-    const work = (async (): Promise<CachedTtsAudio> => {
-      const now = Date.now();
-      let primaryErr: unknown = null;
-
-      // Tier 2: Try Gemini TTS if configured & not in 429 cooldown
-      if (hasApiKey() && now >= ttsCooldownUntilMs) {
-        try {
-          const wavBuffer = await synthFn(text);
-          const entry: CachedTtsAudio = {
-            buffer: wavBuffer,
-            mimeType: 'audio/wav',
-          };
-          resolvedSource = 'api';
-          setLocalTtsMemCache(text, entry);
-          if (!isolated) writeTtsDiskCache(text, entry);
-          return entry;
-        } catch (err) {
-          primaryErr = err;
-          const retryAfterSec = extractRateLimitRetrySec(err);
-          if (retryAfterSec !== null) {
-            ttsCooldownUntilMs = Math.max(
-              ttsCooldownUntilMs,
-              Date.now() + retryAfterSec * 1000
-            );
-          } else {
-            console.error(
-              '[/api/tts] primary Gemini error, switching to fallback:',
-              err instanceof Error ? err.message : err
-            );
-          }
-        }
-      } else if (now < ttsCooldownUntilMs) {
-        primaryErr = new TtsRateLimitError(
-          Math.max(1, Math.ceil((ttsCooldownUntilMs - now) / 1000)),
-          'Gemini TTS rate-limit cooldown active'
-        );
-      }
-
-      // Tier 3: Real-audio server MP3 fallback (works in ALL browsers & sandboxed iframes, 0 API cost)
-      if (fallbackSynthFn) {
-        const mp3Buffer = await fallbackSynthFn(text);
-        const entry: CachedTtsAudio = {
-          buffer: mp3Buffer,
-          mimeType: 'audio/mpeg',
-        };
-        resolvedSource = 'fallback_mp3';
-        setLocalTtsMemCache(text, entry);
-        if (!isolated) writeTtsDiskCache(text, entry);
-        return entry;
-      }
-
-      if (primaryErr) throw primaryErr;
-      throw new Error('TTS service is not configured.');
-    })();
-
-    localInFlight.set(text, work);
-    try {
-      const audio = await work;
-      return { hit: true, audio, source: resolvedSource };
-    } finally {
-      localInFlight.delete(text);
-    }
-  }
-
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.status(200).json({ ok: true });
+    res.json({
+      authenticated: true,
+      oauthConfigured: isGoogleOAuthConfigured(),
+      user: {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+        role: user.role,
+        isAdmin: user.isAdmin,
+        allowed: user.allowed,
+      },
+    });
   });
 
   app.post(
-    '/api/tts',
-    express.json({ limit: '32kb' }),
-    async (req: Request, res: Response) => {
-      const text = sanitizeText(req.body?.text);
-      const cacheOnly = req.body?.cacheOnly === true;
-      if (!text) {
-        res.status(400).json({ error: 'Missing text to synthesize.' });
+    '/api/auth/logout',
+    auth.requireOriginForMutation,
+    (req: Request, res: Response) => {
+      const rawToken =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : '';
+      if (rawToken) {
+        db.deleteSessionByRawToken(rawToken);
+      }
+      res.clearCookie(SESSION_COOKIE_NAME, clearCookieOptions(req));
+      res.json({ ok: true });
+    }
+  );
+
+  // Enforce Origin header validation on all cookie-authenticated mutations below
+  app.use('/api', auth.requireOriginForMutation);
+
+  // --- Member Learning State & Profile APIs ---
+  app.get('/api/me/state', auth.requireMember, (req: RequestWithAuth, res: Response) => {
+    const u = req.authUser!;
+    const fullState = db.getFullLearnerState({
+      uid: u.uid,
+      email: u.email,
+      displayName: u.displayName,
+      photoURL: u.photoURL,
+    });
+    res.json(fullState);
+  });
+
+  app.patch(
+    '/api/me/preferences',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const updated = db.updateUserPreferences(u.uid, {
+        dailyGoalMinutes: req.body?.dailyGoalMinutes,
+        speechRate: req.body?.speechRate,
+        selectedLevel: req.body?.selectedLevel,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Không tìm thấy hồ sơ học viên.' });
         return;
       }
-
-      const started = Date.now();
-      try {
-        // Check cache first (0ms, zero upstream calls)
-        const cachedCheck = await synthesizeForApp(text, true);
-        if (cachedCheck.hit) {
-          recordTtsMetric(
-            cachedCheck.source === 'disk_cache' ? 'disk_cache' : 'mem_cache',
-            Date.now() - started
-          );
-          res.setHeader('Content-Type', cachedCheck.audio.mimeType);
-          res.setHeader('X-TTS-Source', cachedCheck.source);
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          res.setHeader(
-            'Content-Length',
-            String(cachedCheck.audio.buffer.length)
-          );
-          res.status(200).send(cachedCheck.audio.buffer);
-          return;
-        }
-
-        if (cacheOnly) {
-          res.status(204).end();
-          return;
-        }
-
-        const result = await synthesizeForApp(text, false);
-        if (!result.hit) {
-          res.status(204).end();
-          return;
-        }
-
-        recordTtsMetric(
-          result.source === 'fallback_mp3' ? 'fallback' : result.source,
-          Date.now() - started
-        );
-        res.setHeader('Content-Type', result.audio.mimeType);
-        res.setHeader('X-TTS-Source', result.source);
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        res.setHeader('Content-Length', String(result.audio.buffer.length));
-        res.status(200).send(result.audio.buffer);
-      } catch (err) {
-        const retryAfterSec = extractRateLimitRetrySec(err);
-        if (retryAfterSec !== null) {
-          ttsCooldownUntilMs = Math.max(
-            ttsCooldownUntilMs,
-            Date.now() + retryAfterSec * 1000
-          );
-          recordTtsMetric('rate_limit', Date.now() - started);
-          res.setHeader('Retry-After', String(retryAfterSec));
-          res.status(429).json({
-            error: 'tts_rate_limited',
-            retryAfterSec,
-          });
-          return;
-        }
-
-        const message = err instanceof Error ? err.message : 'TTS failed';
-        recordTtsMetric('error', Date.now() - started, message);
-        console.error('[/api/tts] synthesis error:', message);
-        res.status(502).json({
-          error: 'Failed to synthesize audio right now.',
-        });
-      }
+      res.json({ profile: updated });
     }
   );
 
   app.post(
+    '/api/me/lessons/complete',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const lessonId = String(req.body?.lessonId || '').trim();
+      if (!lessonId) {
+        res.status(400).json({ error: 'Thiếu lessonId.' });
+        return;
+      }
+      const result = db.completeLesson(u.uid, {
+        lessonId,
+        score: Number(req.body?.score || 0),
+        xpEarned: Number(req.body?.xpEarned || 0),
+      });
+      if (!result) {
+        res.status(404).json({ error: 'Không tìm thấy hồ sơ học viên.' });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.post(
+    '/api/me/practice-xp',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const updated = db.awardPracticeXp(u.uid, {
+        xpGain: Number(req.body?.xpGain || 0),
+        activityKey:
+          typeof req.body?.activityKey === 'string'
+            ? req.body.activityKey
+            : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Không tìm thấy hồ sơ học viên.' });
+        return;
+      }
+      res.json({ profile: updated });
+    }
+  );
+
+  app.post(
+    '/api/me/mastered-words',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const wordId = String(req.body?.wordId || '').trim();
+      if (!wordId) {
+        res.status(400).json({ error: 'Thiếu wordId.' });
+        return;
+      }
+      const updated = db.markWordMastered(u.uid, {
+        wordId,
+        awardXp: req.body?.awardXp !== false,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Không tìm thấy hồ sơ học viên.' });
+        return;
+      }
+      res.json({ profile: updated });
+    }
+  );
+
+  // --- Saved Vocabulary Notebook APIs ---
+  app.post('/api/words', auth.requireMember, (req: RequestWithAuth, res: Response) => {
+    const u = req.authUser!;
+    const entry = db.upsertSavedWord(u.uid, {
+      id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+      term: String(req.body?.term || ''),
+      ipa: String(req.body?.ipa || ''),
+      meaning: String(req.body?.meaning || ''),
+      example: String(req.body?.example || ''),
+      category: String(req.body?.category || 'custom'),
+      masteryLevel:
+        req.body?.masteryLevel !== undefined
+          ? Number(req.body.masteryLevel)
+          : 0,
+    });
+    if (!entry) {
+      res.status(400).json({ error: 'Cần nhập đầy đủ từ vựng và nghĩa tiếng Việt.' });
+      return;
+    }
+    res.status(201).json({ word: entry });
+  });
+
+  app.put(
+    '/api/words/:wordId',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const ok = db.updateSavedWord(u.uid, String(req.params.wordId || ''), {
+        term: String(req.body?.term || ''),
+        ipa: String(req.body?.ipa || ''),
+        meaning: String(req.body?.meaning || ''),
+        example: String(req.body?.example || ''),
+        category: String(req.body?.category || 'custom'),
+      });
+      if (!ok) {
+        res.status(404).json({ error: 'Không tìm thấy từ vựng cần cập nhật.' });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  app.patch(
+    '/api/words/:wordId/mastery',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const ok = db.updateSavedWordMastery(
+        u.uid,
+        String(req.params.wordId || ''),
+        Number(req.body?.masteryLevel || 0)
+      );
+      if (!ok) {
+        res.status(404).json({ error: 'Không tìm thấy từ vựng.' });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/words/:wordId',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.deleteSavedWord(u.uid, String(req.params.wordId || ''));
+      res.json({ ok: true });
+    }
+  );
+
+  // --- Study Groups APIs ---
+  app.post('/api/groups', auth.requireMember, (req: RequestWithAuth, res: Response) => {
+    const u = req.authUser!;
+    db.getOrCreateUserProfile(u);
+    const result = db.createStudyGroup(u.uid, {
+      name: String(req.body?.name || ''),
+      weeklyGoalXp: Number(req.body?.weeklyGoalXp || 200),
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json(result);
+  });
+
+  app.post(
+    '/api/groups/join',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const result = db.joinStudyGroup(u.uid, String(req.body?.code || ''));
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.get(
+    '/api/groups/:groupId',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const details = db.getGroupDetails(u.uid, String(req.params.groupId || ''));
+      if (!details) {
+        res.status(404).json({ error: 'Không tìm thấy nhóm hoặc bạn không thuộc nhóm này.' });
+        return;
+      }
+      res.json(details);
+    }
+  );
+
+  app.delete(
+    '/api/groups/:groupId/leave',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.leaveStudyGroup(u.uid, String(req.params.groupId || ''));
+      res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/groups/:groupId/members/:memberUid/cheer',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const ok = db.cheerGroupMember(
+        u.uid,
+        String(req.params.groupId || ''),
+        String(req.params.memberUid || '')
+      );
+      if (!ok) {
+        res.status(400).json({ error: 'Không thể gửi cổ vũ lúc này.' });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // --- Peer-to-Peer Friends APIs ---
+  app.post(
+    '/api/friends/request',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      db.getOrCreateUserProfile(u);
+      const result = db.sendFriendRequest(u.uid, String(req.body?.code || ''));
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.post(
+    '/api/friends/:pairId/accept',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const stats = db.acceptFriendRequest(u.uid, String(req.params.pairId || ''));
+      res.json(stats);
+    }
+  );
+
+  app.delete(
+    '/api/friends/:pairId',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      const stats = db.removeFriendship(u.uid, String(req.params.pairId || ''));
+      res.json(stats);
+    }
+  );
+
+  app.get(
+    '/api/friends/stats',
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const u = req.authUser!;
+      res.json(db.getFriendStats(u.uid));
+    }
+  );
+
+  // --- Local M4 AI: Kokoro TTS + Persistent Cache ---
+  app.post('/api/tts', auth.requireMember, async (req: RequestWithAuth, res: Response) => {
+    const startMs = Date.now();
+    const text = sanitizeText(req.body?.text);
+    const cacheOnly = Boolean(req.body?.cacheOnly);
+    if (!text) {
+      res.status(400).json({ error: 'Missing text for speech synthesis.' });
+      return;
+    }
+
+    // 1. RAM cache
+    const memCached = ttsCache.get(text);
+    if (memCached) {
+      recordTtsMetric('mem_cache', Date.now() - startMs);
+      res.setHeader('Content-Type', memCached.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-TTS-Source', 'memory-cache');
+      res.send(memCached.buffer);
+      return;
+    }
+
+    // 2. Persistent disk cache
+    const diskCached = readTtsDiskCache(text);
+    if (diskCached) {
+      setTtsMemCache(text, diskCached);
+      recordTtsMetric('disk_cache', Date.now() - startMs);
+      res.setHeader('Content-Type', diskCached.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-TTS-Source', 'disk-cache');
+      res.send(diskCached.buffer);
+      return;
+    }
+
+    if (cacheOnly) {
+      res.status(204).end();
+      return;
+    }
+
+    // 3. Local Kokoro-82M TTS on Mac mini M4
+    const localTtsBase = options.localTtsUrlOverride ?? getLocalTtsBaseUrl();
+    if (!localTtsBase) {
+      recordTtsMetric('fallback', Date.now() - startMs);
+      res.setHeader('Retry-After', '120');
+      res.status(503).json({ error: 'Local TTS chưa được cấu hình.' });
+      return;
+    }
+
+    try {
+      let pending = inFlightTts.get(text);
+      if (!pending) {
+        pending = synthesizeWithLocalKokoro(text, localTtsBase).then((audio) => {
+          setTtsMemCache(text, audio);
+          writeTtsDiskCache(text, audio);
+          return audio;
+        });
+        inFlightTts.set(text, pending);
+        pending
+          .finally(() => {
+            inFlightTts.delete(text);
+          })
+          .catch(() => {
+            // Handled by caller
+          });
+      }
+
+      const audio = await pending;
+      recordTtsMetric('api', Date.now() - startMs);
+      res.setHeader('Content-Type', audio.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-TTS-Source', 'local-kokoro');
+      res.send(audio.buffer);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      recordTtsMetric('error', Date.now() - startMs, msg);
+      res.setHeader('Retry-After', '60');
+      res.status(503).json({
+        error: 'Dịch vụ Kokoro TTS nội bộ tạm bận. Đang chuyển giọng đọc trình duyệt.',
+      });
+    }
+  });
+
+  // --- Local M4 AI: Whisper.cpp Pronunciation Scoring ---
+  app.post(
     '/api/pronunciation-score',
-    express.json({ limit: '4mb' }),
-    async (req: Request, res: Response) => {
-      const started = Date.now();
+    auth.requireMember,
+    async (req: RequestWithAuth, res: Response) => {
+      const startMs = Date.now();
       const targetText = sanitizeText(req.body?.targetText);
       const clientTranscript = sanitizeText(req.body?.clientTranscript);
       const mimeType = sanitizeAudioMime(req.body?.mimeType);
@@ -641,334 +708,217 @@ export async function createApp(options: CreateAppOptions = {}) {
           : '';
 
       if (!targetText) {
-        res.status(400).json({ error: 'Thiếu câu tiếng Anh mẫu.' });
+        res.status(400).json({ error: 'Thiếu câu mẫu cần chấm điểm.' });
+        return;
+      }
+      if (!mimeType || !audioBase64 || audioBase64.length < 100) {
+        res.status(400).json({ error: 'Dữ liệu ghi âm không hợp lệ hoặc quá ngắn.' });
+        return;
+      }
+      if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+        res.status(413).json({
+          error: 'Đoạn ghi âm quá dài (tối đa khoảng 15 giây). Hãy thử nói ngắn gọn hơn.',
+        });
         return;
       }
 
-      // 1. Check error-pattern cache first (0 API cost, 1ms response!)
-      const normTarget = normalizePatternSegment(targetText);
-      const normClientTranscript = normalizePatternSegment(clientTranscript);
-      if (normTarget && normClientTranscript.length >= 2) {
-        const patternKey = `${normTarget}::${normClientTranscript}`;
-        const cached = patternCache.get(patternKey);
-        if (cached) {
-          setPatternCache(patternKey, cached);
-          recordPronunciationServerMetric('cache', Date.now() - started);
-          res.status(200).json({ ...cached, source: 'cache' });
+      // 1. Pattern cache hit ($0, 0ms)
+      if (clientTranscript) {
+        const patternHit = lookupPronPatternCache(targetText, clientTranscript);
+        if (patternHit) {
+          recordPronunciationServerMetric('cache', Date.now() - startMs);
+          res.json({ ...patternHit, source: 'cache' });
           return;
         }
       }
 
-      if (!mimeType) {
-        res.status(400).json({ error: 'Định dạng âm thanh không được hỗ trợ.' });
-        return;
-      }
-      if (
-        audioBase64.length < 100 ||
-        audioBase64.length > MAX_AUDIO_BASE64_CHARS
-      ) {
-        res.status(400).json({
-          error: 'Bản ghi âm quá ngắn hoặc quá dài. Hãy đọc trong 1–12 giây nhé.',
-        });
-        return;
-      }
-
-      if (!hasApiKey()) {
-        recordPronunciationServerMetric('rate_limit', 0);
+      // 2. Local Whisper.cpp server on Mac mini M4
+      const localWhisperBase =
+        options.localWhisperUrlOverride ?? getLocalWhisperBaseUrl();
+      if (!localWhisperBase) {
         res.status(503).json({
-          error: 'Dịch vụ chấm phát âm AI chưa sẵn sàng.',
-        });
-        return;
-      }
-
-      const now = Date.now();
-      if (now < pronCooldownUntilMs) {
-        const retryAfterSec = Math.max(
-          1,
-          Math.ceil((pronCooldownUntilMs - now) / 1000)
-        );
-        recordPronunciationServerMetric('rate_limit', now - started);
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.status(429).json({
           error: 'quota_exceeded',
-          upstreamRateLimited: true,
-          retryAfterSec,
-        });
-        return;
-      }
-
-      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      if (!checkAndIncrementDeepQuota(clientIp)) {
-        recordPronunciationServerMetric('quota', Date.now() - started);
-        res.status(429).json({
-          error: 'quota_exceeded',
+          retryAfterSec: 180,
+          message:
+            'Chưa cấu hình Whisper nội bộ — trình duyệt sẽ chấm điểm phát âm trực tiếp.',
         });
         return;
       }
 
       try {
-        let evaluation: CachedPronunciationEval;
-        let tokensUsed = 0;
-
-        if (options.pronunciationScorer) {
-          const customRes = await options.pronunciationScorer({
-            targetText,
-            mimeType,
-            audioBase64,
-          });
-          evaluation = customRes.evaluation;
-          tokensUsed = customRes.tokensUsed || 0;
-        } else {
-          const interaction = await ai.interactions.create(
-            {
-              model: 'gemini-helium',
-              system_instruction:
-                'You are a friendly, encouraging English pronunciation coach for Vietnamese beginners (A0–A2). Listen carefully to the learner audio and compare it against the target English text. Score honestly from 0 to 100 (0 if silence/unintelligible, 40–69 if understandable with pronunciation errors, 70–84 if good with minor issues, 85–100 if clear and accurate). Give short, actionable Vietnamese feedback (max 2 sentences) mentioning specific ending sounds, vowels, or stress to improve.',
-              input: [
-                {
-                  type: 'audio',
-                  mime_type: mimeType,
-                  data: audioBase64,
-                },
-                {
-                  type: 'text',
-                  text: `Target English text: "${targetText}". Evaluate each word of the target text in order, transcribe what you actually heard, assign a 0-100 pronunciation score, and write brief Vietnamese coaching feedback.`,
-                },
-              ],
-              generation_config: {
-                thinking_level: 'minimal',
-              },
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: {
-                  type: 'object',
-                  properties: {
-                    score: {
-                      type: 'integer',
-                      description: 'Overall pronunciation score from 0 to 100.',
-                    },
-                    transcript: {
-                      type: 'string',
-                      description:
-                        'Exact English words heard from the audio, or empty string if silent.',
-                    },
-                    feedbackVi: {
-                      type: 'string',
-                      description:
-                        'Encouraging 1-2 sentence Vietnamese feedback on pronunciation, stress, or ending sounds.',
-                    },
-                    words: {
-                      type: 'array',
-                      description:
-                        'Word-by-word evaluation matching each word in the target English text in order.',
-                      items: {
-                        type: 'object',
-                        properties: {
-                          word: { type: 'string' },
-                          status: {
-                            type: 'string',
-                            enum: ['correct', 'close', 'missed'],
-                          },
-                          noteVi: {
-                            type: 'string',
-                            description:
-                              'Optional short Vietnamese pronunciation tip for close/missed words.',
-                          },
-                        },
-                        required: ['word', 'status'],
-                      },
-                    },
-                  },
-                  required: ['score', 'transcript', 'feedbackVi', 'words'],
-                },
-              },
-              store: false,
-            },
-            { maxRetries: 0, timeout: 10000 }
-          );
-
-          const usage = (
-            interaction as unknown as {
-              usage?: {
-                total_tokens?: number;
-                total_input_tokens?: number;
-                total_output_tokens?: number;
-              };
-            }
-          ).usage;
-          if (usage) {
-            tokensUsed =
-              Number(usage.total_tokens) ||
-              (Number(usage.total_input_tokens) || 0) +
-                (Number(usage.total_output_tokens) || 0);
-          }
-
-          const rawJson = interaction.output_text?.trim();
-          if (!rawJson) {
-            throw new Error('Model returned empty pronunciation evaluation');
-          }
-
-          const parsed = JSON.parse(rawJson) as {
-            score?: number;
-            transcript?: string;
-            feedbackVi?: string;
-            words?: Array<{ word?: string; status?: string; noteVi?: string }>;
-          };
-
-          evaluation = {
-            score: Math.max(
-              0,
-              Math.min(100, Math.round(Number(parsed.score) || 0))
-            ),
-            transcript: String(parsed.transcript || '').slice(0, 300),
-            feedbackVi:
-              String(parsed.feedbackVi || '').trim().slice(0, 400) ||
-              'Hãy nghe mẫu chậm và thử đọc lại rõ âm cuối nhé!',
-            words: Array.isArray(parsed.words)
-              ? parsed.words.slice(0, 40).map((w) => ({
-                  word: String(w.word || '').slice(0, 40),
-                  status:
-                    w.status === 'correct' ||
-                    w.status === 'close' ||
-                    w.status === 'missed'
-                      ? w.status
-                      : 'close',
-                  noteVi: w.noteVi ? String(w.noteVi).slice(0, 120) : undefined,
-                }))
-              : [],
-          };
-        }
-
-        // Store reusable error pattern for future zero-cost hits
-        if (normTarget && normClientTranscript.length >= 2) {
-          setPatternCache(`${normTarget}::${normClientTranscript}`, evaluation);
-        }
-        const normModelTranscript = normalizePatternSegment(
-          evaluation.transcript
+        const transcript = await transcribeWithLocalWhisper(
+          audioBase64,
+          mimeType,
+          localWhisperBase
         );
-        if (normTarget && normModelTranscript.length >= 2) {
-          setPatternCache(`${normTarget}::${normModelTranscript}`, evaluation);
-        }
-
-        recordPronunciationServerMetric(
-          'deep',
-          Date.now() - started,
-          undefined,
-          tokensUsed
+        const evaluation = evaluateTranscriptAgainstTarget(
+          targetText,
+          transcript
         );
-        res.status(200).json({ ...evaluation, source: 'deep' });
-      } catch (err) {
-        const retryAfterSec = extractRateLimitRetrySec(err);
-        if (retryAfterSec !== null) {
-          pronCooldownUntilMs = Math.max(
-            pronCooldownUntilMs,
-            Date.now() + retryAfterSec * 1000
-          );
-          recordPronunciationServerMetric('rate_limit', Date.now() - started);
-          res.setHeader('Retry-After', String(retryAfterSec));
-          res.status(429).json({
-            error: 'quota_exceeded',
-            upstreamRateLimited: true,
-            retryAfterSec,
-          });
-          return;
+
+        if (clientTranscript) {
+          setPronPatternCache(targetText, clientTranscript, evaluation);
+        }
+        if (evaluation.transcript) {
+          setPronPatternCache(targetText, evaluation.transcript, evaluation);
         }
 
-        const message =
-          err instanceof Error ? err.message : 'Pronunciation scoring failed';
-        recordPronunciationServerMetric('error', Date.now() - started, message);
-        console.error('[/api/pronunciation-score] error:', message);
-        res.status(502).json({
-          error: 'Không thể chấm điểm phát âm lúc này. Vui lòng thử lại nhé.',
+        recordPronunciationServerMetric('deep', Date.now() - startMs);
+        res.json({ ...evaluation, source: 'deep' });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        recordPronunciationServerMetric('error', Date.now() - startMs, msg);
+        res.status(503).json({
+          error: 'quota_exceeded',
+          retryAfterSec: 60,
+          message: 'Dịch vụ Whisper nội bộ tạm bận. Đang chuyển về chấm cục bộ.',
         });
       }
     }
   );
 
-  // Anonymous client telemetry ingestion (strictly validated & rate-limited, zero PII)
+  // --- Member Telemetry Events ---
   app.post(
     '/api/telemetry/event',
-    express.json({ limit: '8kb' }),
-    (req: Request, res: Response) => {
-      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      if (!allowTelemetryEvent(clientIp)) {
-        res.status(429).json({ ok: false });
-        return;
-      }
-
-      const eventType =
-        typeof req.body?.eventType === 'string' ? req.body.eventType.trim() : '';
-      const sessionId =
-        typeof req.body?.sessionId === 'string'
-          ? req.body.sessionId.trim().slice(0, 64)
-          : undefined;
-      const level =
-        typeof req.body?.level === 'string' ? req.body.level.trim() : undefined;
-      const section =
-        typeof req.body?.section === 'string'
-          ? req.body.section.trim()
-          : undefined;
-      const detail =
-        typeof req.body?.detail === 'string'
-          ? req.body.detail.trim().slice(0, 220)
-          : undefined;
-
-      const accepted = recordClientTelemetryEvent({
+    auth.requireMember,
+    (req: RequestWithAuth, res: Response) => {
+      const eventType = String(req.body?.eventType || '');
+      const ok = recordClientTelemetryEvent({
         eventType,
-        sessionId,
-        level,
-        section,
-        detail,
+        sessionId:
+          typeof req.body?.sessionId === 'string'
+            ? req.body.sessionId
+            : undefined,
+        level:
+          typeof req.body?.level === 'string' ? req.body.level : undefined,
+        section:
+          typeof req.body?.section === 'string' ? req.body.section : undefined,
+        detail:
+          typeof req.body?.detail === 'string' ? req.body.detail : undefined,
       });
-
-      res.status(accepted ? 202 : 400).json({ ok: accepted });
+      res.status(ok ? 204 : 400).end();
     }
   );
 
-  // Protected Admin-Only Telemetry Dashboard API (cryptographically verified Firebase Admin Bearer token)
-  app.get('/api/admin/telemetry', async (req: Request, res: Response) => {
-    const authResult = await verifyFirebaseAdminBearer(
-      req.headers.authorization
-    );
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.reason });
-      return;
+  // --- Admin: Member Allowlist Management (SQLite) ---
+  app.get(
+    '/api/admin/members',
+    auth.requireAdmin,
+    (_req: RequestWithAuth, res: Response) => {
+      res.json({
+        admins: Array.from(getAdminEmails()),
+        members: db.listAllowedMembers(),
+      });
     }
+  );
 
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(
-      buildAdminTelemetrySnapshot({
-        ttsDiskFileCount: countTtsDiskFiles(),
-        patternCacheSize: patternCache.size,
-        ttsCooldownUntilMs,
-        pronCooldownUntilMs,
-        hasGeminiApiKey: hasApiKey(),
-      })
-    );
-  });
+  app.post(
+    '/api/admin/members',
+    auth.requireAdmin,
+    (req: RequestWithAuth, res: Response) => {
+      const adminEmail = req.authUser!.email;
+      const rawEmails: unknown[] = Array.isArray(req.body?.emails)
+        ? req.body.emails
+        : typeof req.body?.email === 'string'
+        ? [req.body.email]
+        : [];
+      const note = typeof req.body?.note === 'string' ? req.body.note : '';
+
+      const uniqueEmails = Array.from(
+        new Set(
+          rawEmails
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter(Boolean)
+        )
+      ).slice(0, 25);
+
+      if (uniqueEmails.length === 0) {
+        res.status(400).json({ error: 'Vui lòng nhập ít nhất một email Google.' });
+        return;
+      }
+
+      const invalid = uniqueEmails.filter(
+        (e) => e.length < 5 || e.length > 128 || !EMAIL_PATTERN.test(e)
+      );
+      if (invalid.length > 0) {
+        res
+          .status(400)
+          .json({ error: `Email không hợp lệ: ${invalid.slice(0, 3).join(', ')}` });
+        return;
+      }
+
+      let addedCount = 0;
+      for (const email of uniqueEmails) {
+        if (isAdminEmail(email)) continue;
+        db.addAllowedMember(email, note, adminEmail);
+        addedCount += 1;
+      }
+
+      res.status(201).json({
+        ok: true,
+        addedCount,
+        members: db.listAllowedMembers(),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/members/:email',
+    auth.requireAdmin,
+    (req: RequestWithAuth, res: Response) => {
+      const email = decodeURIComponent(String(req.params.email || ''))
+        .trim()
+        .toLowerCase();
+      if (!email) {
+        res.status(400).json({ error: 'Thiếu email cần thu hồi.' });
+        return;
+      }
+      if (isAdminEmail(email)) {
+        res
+          .status(400)
+          .json({ error: 'Không thể thu hồi quyền của quản trị viên mặc định.' });
+        return;
+      }
+      db.removeAllowedMember(email);
+      res.json({ ok: true, members: db.listAllowedMembers() });
+    }
+  );
+
+  // --- Admin: System Telemetry ---
+  app.get(
+    '/api/admin/telemetry',
+    auth.requireAdmin,
+    async (_req: RequestWithAuth, res: Response) => {
+      const [localTtsStatus, localWhisperStatus] = await Promise.all([
+        probeServiceHealth(options.localTtsUrlOverride ?? getLocalTtsBaseUrl()),
+        probeServiceHealth(
+          options.localWhisperUrlOverride ?? getLocalWhisperBaseUrl()
+        ),
+      ]);
+      res.json(
+        buildAdminTelemetrySnapshot({
+          ttsDiskFileCount: countTtsDiskFiles(),
+          patternCacheSize: pronPatternCache.size,
+          localTtsStatus,
+          localWhisperStatus,
+          sqliteStats: db.getHealthStats(),
+        })
+      );
+    }
+  );
 
   app.post(
     '/api/admin/telemetry/clear-errors',
-    async (req: Request, res: Response) => {
-      const authResult = await verifyFirebaseAdminBearer(
-        req.headers.authorization
-      );
-      if (!authResult.ok) {
-        res.status(authResult.status).json({ error: authResult.reason });
-        return;
-      }
+    auth.requireAdmin,
+    (_req: RequestWithAuth, res: Response) => {
       clearTelemetryErrors();
-      res.status(200).json({ ok: true });
+      res.json({ ok: true });
     }
   );
 
-  const enableVite = options.enableVite ?? true;
-  const isProd =
-    process.env.NODE_ENV === 'production' ||
-    process.env.npm_lifecycle_event === 'start';
-
-  if (enableVite) {
+  // --- Vite Dev / Production Static Serving ---
+  if (options.enableVite !== false) {
+    const isProd = process.env.NODE_ENV === 'production';
     if (!isProd) {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
@@ -977,10 +927,10 @@ export async function createApp(options: CreateAppOptions = {}) {
       });
       app.use(vite.middlewares);
     } else {
-      const distDir = path.resolve(APP_ROOT, 'dist');
-      app.use(express.static(distDir));
-      app.get('*', (_req: Request, res: Response) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+      const distPath = path.join(APP_ROOT, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
       });
     }
   }

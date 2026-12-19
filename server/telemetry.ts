@@ -1,167 +1,45 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const DEFAULT_TELEMETRY_DIR =
+  process.env.LINGOSTEP_DATA_DIR || path.join(os.tmpdir(), 'lingostep-cache');
+const TELEMETRY_FILE = path.join(DEFAULT_TELEMETRY_DIR, 'telemetry.json');
 
-const CACHE_ROOT = path.join(os.tmpdir(), 'lingostep-cache');
-const TELEMETRY_FILE = path.join(CACHE_ROOT, 'telemetry.json');
-const FIREBASE_CONFIG_FILE = path.resolve(
-  __dirname,
-  '..',
-  'firebase-applet-config.json'
-);
+const DEFAULT_ADMIN_EMAILS = [
+  'trantienduat98@gmail.com',
+  'trantienduat98extra@gmail.com',
+];
 
-const DEFAULT_ADMIN_EMAIL = 'trantienduat98@gmail.com';
-const GOOGLE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+export function getAdminEmails(): Set<string> {
+  const emails = new Set<string>(DEFAULT_ADMIN_EMAILS);
+  const fromEnv = (process.env.ADMIN_EMAIL || '')
+    .split(/[\s,;]+/)
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  for (const e of fromEnv) {
+    emails.add(e);
+  }
+  return emails;
+}
 
 export function getAdminEmail(): string {
   const fromEnv = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  return fromEnv || DEFAULT_ADMIN_EMAIL;
+  return fromEnv || DEFAULT_ADMIN_EMAILS[0];
 }
 
-let cachedProjectId: string | null = null;
-function getFirebaseProjectId(): string {
-  if (cachedProjectId) return cachedProjectId;
-  try {
-    const raw = fs.readFileSync(FIREBASE_CONFIG_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as { projectId?: string };
-    cachedProjectId = String(parsed.projectId || '').trim();
-  } catch {
-    cachedProjectId = '';
-  }
-  return cachedProjectId;
+export function isAdminEmail(email: string): boolean {
+  return getAdminEmails().has(email.trim().toLowerCase());
 }
 
-// --- Cryptographic Firebase ID Token Verification (RS256 against Google X.509 Certs) ---
-let cachedCerts: Record<string, string> = {};
-let certsExpiresAtMs = 0;
-
-async function fetchGooglePublicCerts(): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (Object.keys(cachedCerts).length > 0 && now < certsExpiresAtMs) {
-    return cachedCerts;
-  }
-
-  const response = await fetch(GOOGLE_CERTS_URL);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch Firebase public keys (${response.status})`);
-  }
-
-  const cc = response.headers.get('cache-control') || '';
-  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) : 3600;
-
-  const certs = (await response.json()) as Record<string, string>;
-  cachedCerts = certs;
-  certsExpiresAtMs = now + Math.max(300, Math.min(86400, maxAgeSec)) * 1000;
-  return certs;
-}
-
-function decodeBase64UrlJson<T>(segment: string): T | null {
-  try {
-    const padded = segment
-      .replace(/-/g, '+')
-      .replace(/_/g, '/')
-      .padEnd(Math.ceil(segment.length / 4) * 4, '=');
-    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as T;
-  } catch {
-    return null;
-  }
-}
-
-export interface VerifiedAdminResult {
-  ok: boolean;
-  status: 200 | 401 | 403;
-  email?: string;
-  uid?: string;
-  reason?: string;
-}
-
-export async function verifyFirebaseAdminBearer(
-  authHeader: string | undefined
-): Promise<VerifiedAdminResult> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, reason: 'Thiếu mã xác thực.' };
-  }
-
-  const token = authHeader.slice('Bearer '.length).trim();
-  const parts = token.split('.');
-  if (parts.length !== 3) {
-    return { ok: false, status: 401, reason: 'Mã xác thực không hợp lệ.' };
-  }
-
-  const [headerSeg, payloadSeg, sigSeg] = parts;
-  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerSeg);
-  const payload = decodeBase64UrlJson<{
-    aud?: string;
-    iss?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    email?: string;
-    email_verified?: boolean;
-  }>(payloadSeg);
-
-  if (!header || !payload || header.alg !== 'RS256' || !header.kid) {
-    return { ok: false, status: 401, reason: 'Token không hợp lệ.' };
-  }
-
-  const projectId = getFirebaseProjectId();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    !projectId ||
-    payload.aud !== projectId ||
-    payload.iss !== `https://securetoken.google.com/${projectId}` ||
-    !payload.sub ||
-    typeof payload.exp !== 'number' ||
-    payload.exp <= nowSec ||
-    typeof payload.iat !== 'number' ||
-    payload.iat > nowSec + 120
-  ) {
-    return { ok: false, status: 401, reason: 'Phiên đăng nhập đã hết hạn.' };
-  }
-
-  try {
-    const certs = await fetchGooglePublicCerts();
-    const cert = certs[header.kid];
-    if (!cert) {
-      return { ok: false, status: 401, reason: 'Không tìm thấy khóa xác thực.' };
-    }
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerSeg}.${payloadSeg}`);
-    verifier.end();
-
-    const sigBuf = Buffer.from(
-      sigSeg
-        .replace(/-/g, '+')
-        .replace(/_/g, '/')
-        .padEnd(Math.ceil(sigSeg.length / 4) * 4, '='),
-      'base64'
-    );
-    const valid = verifier.verify(cert, sigBuf);
-    if (!valid) {
-      return { ok: false, status: 401, reason: 'Chữ ký xác thực không hợp lệ.' };
-    }
-  } catch {
-    return { ok: false, status: 401, reason: 'Không thể xác minh phiên đăng nhập.' };
-  }
-
-  const email = (payload.email || '').trim().toLowerCase();
-  if (!payload.email_verified || !email) {
-    return { ok: false, status: 403, reason: 'Email chưa được xác minh.' };
-  }
-
-  if (email !== getAdminEmail()) {
-    return { ok: false, status: 403, reason: 'Chỉ tài khoản quản trị mới có quyền xem.' };
-  }
-
-  return { ok: true, status: 200, email, uid: payload.sub };
+export function getEnvAllowedMembers(): Set<string> {
+  const raw = process.env.ALLOWED_MEMBERS || '';
+  return new Set(
+    raw
+      .split(/[\s,;]+/)
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean)
+  );
 }
 
 // --- Persistent Telemetry Store ---
@@ -233,7 +111,6 @@ const MAX_DAILY_BUCKETS = 14;
 const SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const bootTimeMs = Date.now();
-// Active anonymous session IDs seen in last 24h (in-memory only, zero PII)
 const activeSessions = new Map<string, number>();
 
 function getUtcDay(): string {
@@ -277,7 +154,10 @@ function createEmptyState(): TelemetryPersistedState {
 let state: TelemetryPersistedState = createEmptyState();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
-function normalizeDailyBucket(day: string, raw?: Partial<DailyBucket>): DailyBucket {
+function normalizeDailyBucket(
+  day: string,
+  raw?: Partial<DailyBucket>
+): DailyBucket {
   return {
     day,
     sessions: Number(raw?.sessions) || 0,
@@ -328,7 +208,7 @@ function schedulePersist() {
   persistTimer = setTimeout(() => {
     persistTimer = null;
     try {
-      fs.mkdirSync(CACHE_ROOT, { recursive: true });
+      fs.mkdirSync(DEFAULT_TELEMETRY_DIR, { recursive: true });
       fs.writeFile(TELEMETRY_FILE, JSON.stringify(state), () => {
         // Best-effort async persist
       });
@@ -407,7 +287,7 @@ export function recordTtsMetric(
     state.totals.ttsRateLimits += 1;
   } else {
     state.totals.ttsErrors += 1;
-    pushError('tts', errorMessage || 'TTS synthesis failed');
+    pushError('tts', errorMessage || 'Local TTS synthesis failed');
   }
   schedulePersist();
 }
@@ -415,8 +295,7 @@ export function recordTtsMetric(
 export function recordPronunciationServerMetric(
   outcome: 'cache' | 'deep' | 'quota' | 'rate_limit' | 'error',
   latencyMs: number,
-  errorMessage?: string,
-  tokensUsed?: number
+  errorMessage?: string
 ) {
   const bucket = getTodayBucket();
   if (outcome === 'cache') {
@@ -427,9 +306,6 @@ export function recordPronunciationServerMetric(
     bucket.pronDeep += 1;
     state.totals.pronDeepLatencySumMs += Math.max(0, Math.round(latencyMs));
     state.totals.pronDeepLatencyCount += 1;
-    if (typeof tokensUsed === 'number' && Number.isFinite(tokensUsed) && tokensUsed > 0) {
-      state.totals.pronTokensTotal += Math.round(tokensUsed);
-    }
   } else if (outcome === 'quota') {
     state.totals.pronQuotaHits += 1;
   } else if (outcome === 'rate_limit') {
@@ -437,7 +313,7 @@ export function recordPronunciationServerMetric(
     bucket.pronRateLimits += 1;
   } else {
     state.totals.pronErrors += 1;
-    pushError('pronunciation', errorMessage || 'Pronunciation scoring failed');
+    pushError('pronunciation', errorMessage || 'Local Whisper scoring failed');
   }
   schedulePersist();
 }
@@ -533,9 +409,14 @@ export function clearTelemetryErrors(): void {
 export function buildAdminTelemetrySnapshot(extra: {
   ttsDiskFileCount: number;
   patternCacheSize: number;
-  ttsCooldownUntilMs?: number;
-  pronCooldownUntilMs?: number;
-  hasGeminiApiKey?: boolean;
+  localTtsStatus: 'active' | 'offline' | 'unconfigured';
+  localWhisperStatus: 'active' | 'offline' | 'unconfigured';
+  sqliteStats: {
+    usersCount: number;
+    allowedCount: number;
+    activeSessionsCount: number;
+    fileSizeBytes: number;
+  };
 }) {
   const now = Date.now();
   const cutoff = now - SESSION_WINDOW_MS;
@@ -550,7 +431,6 @@ export function buildAdminTelemetrySnapshot(extra: {
 
   const t = state.totals;
   const today = getTodayBucket();
-  const hasKey = extra.hasGeminiApiKey ?? Boolean(process.env.GEMINI_API_KEY);
 
   const ttsTotal =
     t.ttsMemHits +
@@ -578,7 +458,7 @@ export function buildAdminTelemetrySnapshot(extra: {
       : 0;
 
   const totalApiCalls = t.ttsApiCalls + t.pronDeep;
-  const todayGeminiCalls = today.ttsApiCalls + today.pronDeep;
+  const todayLocalAiCalls = today.ttsApiCalls + today.pronDeep;
   const totalServerRequests =
     ttsTotal +
     t.pronDeep +
@@ -598,34 +478,31 @@ export function buildAdminTelemetrySnapshot(extra: {
         )
       : 0;
 
-  const ttsCooldownRemSec =
-    extra.ttsCooldownUntilMs && extra.ttsCooldownUntilMs > now
-      ? Math.ceil((extra.ttsCooldownUntilMs - now) / 1000)
-      : 0;
-  const pronCooldownRemSec =
-    extra.pronCooldownUntilMs && extra.pronCooldownUntilMs > now
-      ? Math.ceil((extra.pronCooldownUntilMs - now) / 1000)
-      : 0;
-
-  // Actionable alerts so admin knows right away when an update is needed
   const alerts: Array<{ severity: 'warn' | 'info'; message: string }> = [];
-  if (!hasKey) {
+  if (extra.localTtsStatus === 'unconfigured') {
     alerts.push({
       severity: 'info',
       message:
-        'Chưa cấu hình GEMINI_API_KEY — app đang chạy hoàn toàn bằng chế độ dự phòng 0đ (MP3 phát âm + chấm đọc cục bộ).',
+        'Chưa gắn LOCAL_TTS_URL (Kokoro M4) — ứng dụng tự động dùng giọng đọc trình duyệt 0đ.',
+    });
+  } else if (extra.localTtsStatus === 'offline') {
+    alerts.push({
+      severity: 'warn',
+      message:
+        'Dịch vụ Kokoro TTS trên Mac mini chưa phản hồi — trình duyệt đang tự dùng giọng đọc dự phòng.',
     });
   }
-  if (ttsCooldownRemSec > 0) {
+  if (extra.localWhisperStatus === 'unconfigured') {
     alerts.push({
       severity: 'info',
-      message: `Gemini TTS tạm chạm hạn mức (chờ ~${Math.ceil(ttsCooldownRemSec / 60)} phút) — máy chủ đang tự phát giọng MP3 dự phòng (0đ) để học viên vẫn nghe bình thường.`,
+      message:
+        'Chưa gắn LOCAL_WHISPER_URL (whisper.cpp M4) — trình duyệt tự động chấm phát âm cục bộ 0đ.',
     });
-  }
-  if (pronCooldownRemSec > 0) {
+  } else if (extra.localWhisperStatus === 'offline') {
     alerts.push({
-      severity: 'info',
-      message: `Gemini chấm phát âm tạm chạm hạn mức (chờ ~${Math.ceil(pronCooldownRemSec / 60)} phút) — trình duyệt tự động chấm phát âm cục bộ 0đ không gián đoạn.`,
+      severity: 'warn',
+      message:
+        'Dịch vụ Whisper STT trên Mac mini chưa phản hồi — kiểm tra lại whisper-server.',
     });
   }
   if (serverErrorRate >= 5 && totalServerErrors >= 2) {
@@ -640,18 +517,6 @@ export function buildAdminTelemetrySnapshot(extra: {
       message: `Ghi nhận ${t.clientErrors} lỗi trên trình duyệt người dùng. Xem chi tiết ở mục Lỗi gần đây.`,
     });
   }
-  if (t.pronQuotaHits >= 3) {
-    alerts.push({
-      severity: 'info',
-      message: `Có ${t.pronQuotaHits} lượt chạm giới hạn chấm sâu/IP/ngày — cân nhắc tăng quota hoặc nâng gói API nếu lượng người học tăng.`,
-    });
-  }
-  if (avgPronDeepMs > 5000) {
-    alerts.push({
-      severity: 'warn',
-      message: `Thời gian chấm phát âm trung bình chậm (${avgPronDeepMs} ms). Kiểm tra lại kết nối API.`,
-    });
-  }
 
   const dailySeries = Object.values(state.daily)
     .sort((a, b) => b.day.localeCompare(a.day))
@@ -662,6 +527,7 @@ export function buildAdminTelemetrySnapshot(extra: {
     uptimeSeconds: Math.floor((now - bootTimeMs) / 1000),
     trackingSince: state.startedAt,
     activeSessions24h,
+    sqlite: extra.sqliteStats,
     health: {
       totalApiCalls,
       totalServerErrors,
@@ -671,66 +537,51 @@ export function buildAdminTelemetrySnapshot(extra: {
       avgPronDeepMs,
     },
     apiUsage: {
-      hasGeminiApiKey: hasKey,
       today: {
-        geminiTtsCalls: today.ttsApiCalls,
-        geminiPronCalls: today.pronDeep,
-        totalGeminiCalls: todayGeminiCalls,
-        fallbackMp3Calls: today.ttsFallbackCalls,
+        localTtsCalls: today.ttsApiCalls,
+        localWhisperCalls: today.pronDeep,
+        totalLocalAiCalls: todayLocalAiCalls,
         ttsTotal: today.ttsTotal,
       },
       totals: {
-        geminiTtsCalls: t.ttsApiCalls,
-        geminiPronCalls: t.pronDeep,
-        totalGeminiCalls: totalApiCalls,
-        fallbackMp3Calls: t.ttsFallbackCalls,
-        pronTokensTotal: t.pronTokensTotal,
+        localTtsCalls: t.ttsApiCalls,
+        localWhisperCalls: t.pronDeep,
+        totalLocalAiCalls: totalApiCalls,
         totalServerRequests,
       },
       services: [
         {
-          id: 'gemini-tts',
-          label: 'Gemini TTS (gemini-3.8-flash-lite-tts)',
+          id: 'sqlite-db',
+          label: `SQLite Database (${extra.sqliteStats.usersCount} học viên · ${extra.sqliteStats.allowedCount} thành viên)`,
+          endpoint: 'data/lingostep.db (WAL)',
+          status: 'active' as const,
+          callsToday: extra.sqliteStats.activeSessionsCount,
+          callsTotal: extra.sqliteStats.usersCount,
+          savedCount: Math.round(extra.sqliteStats.fileSizeBytes / 1024),
+          avgLatencyMs: 0,
+          errors: 0,
+        },
+        {
+          id: 'local-kokoro-tts',
+          label: 'Kokoro-82M TTS Local (Apple M4 · 0đ)',
           endpoint: '/api/tts',
-          status: !hasKey
-            ? ('unconfigured' as const)
-            : ttsCooldownRemSec > 0
-            ? ('cooldown' as const)
-            : ('active' as const),
-          cooldownRemainingSec: ttsCooldownRemSec,
+          status: extra.localTtsStatus,
           callsToday: today.ttsApiCalls,
           callsTotal: t.ttsApiCalls,
-          savedCount: ttsCached + t.ttsFallbackCalls,
+          savedCount: ttsCached,
           avgLatencyMs: avgTtsApiMs,
           errors: t.ttsErrors,
         },
         {
-          id: 'gemini-pronunciation',
-          label: 'Gemini Chấm phát âm (gemini-helium)',
+          id: 'local-whisper-stt',
+          label: 'Whisper.cpp STT Local (Apple M4 · 0đ)',
           endpoint: '/api/pronunciation-score',
-          status: !hasKey
-            ? ('unconfigured' as const)
-            : pronCooldownRemSec > 0
-            ? ('cooldown' as const)
-            : ('active' as const),
-          cooldownRemainingSec: pronCooldownRemSec,
+          status: extra.localWhisperStatus,
           callsToday: today.pronDeep,
           callsTotal: t.pronDeep,
           savedCount: pronSaved,
           avgLatencyMs: avgPronDeepMs,
           errors: t.pronErrors,
-        },
-        {
-          id: 'fallback-mp3',
-          label: 'MP3 dự phòng trên server (0đ)',
-          endpoint: '/api/tts (auto-fallback)',
-          status: 'active' as const,
-          cooldownRemainingSec: 0,
-          callsToday: today.ttsFallbackCalls,
-          callsTotal: t.ttsFallbackCalls,
-          savedCount: ttsCached,
-          avgLatencyMs: 0,
-          errors: 0,
         },
       ],
     },
@@ -753,7 +604,6 @@ export function buildAdminTelemetrySnapshot(extra: {
       quotaHits: t.pronQuotaHits,
       rateLimits: t.pronRateLimits,
       errors: t.pronErrors,
-      tokensTotal: t.pronTokensTotal,
       savingsRate: pronSavingsRate,
       patternCacheSize: extra.patternCacheSize,
     },

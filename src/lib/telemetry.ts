@@ -1,7 +1,10 @@
-import type { User } from 'firebase/auth';
+import type { AppUser } from './api';
 
 const SESSION_KEY = 'lingostep_anon_sid_v1';
-const ADMIN_EMAIL_HINT = 'trantienduat98@gmail.com';
+export const ADMIN_EMAIL_HINTS = [
+  'trantienduat98@gmail.com',
+  'trantienduat98extra@gmail.com',
+] as const;
 
 export type TelemetryEventType =
   | 'session_ping'
@@ -28,9 +31,11 @@ function getSessionId(): string {
   }
 }
 
-export function isAdminAccount(user: User | null): boolean {
-  if (!user || !user.emailVerified || !user.email) return false;
-  return user.email.trim().toLowerCase() === ADMIN_EMAIL_HINT;
+export function isAdminAccount(user: AppUser | null): boolean {
+  if (!user || !user.email) return false;
+  if (user.isAdmin) return true;
+  const email = user.email.trim().toLowerCase();
+  return (ADMIN_EMAIL_HINTS as readonly string[]).includes(email);
 }
 
 export function trackTelemetry(
@@ -53,6 +58,7 @@ export function trackTelemetry(
 
     fetch('/api/telemetry/event', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true,

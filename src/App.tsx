@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { AccessGate } from './components/AccessGate';
 import { AdminTelemetryView } from './components/AdminTelemetryView';
 import { ChangelogModal, WhatsNewBanner } from './components/ChangelogModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -23,7 +24,7 @@ import {
 } from './lib/telemetry';
 
 function MainApp() {
-  const { user, selectedLevel } = useLearning();
+  const { user, accessStatus, selectedLevel } = useLearning();
   const [activeSection, setActiveSection] = useState<NavSection>('learn');
   const [activeLesson, setActiveLesson] = useState<Lesson | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -35,9 +36,10 @@ function MainApp() {
   const showAdminEntry = isAdminAccount(user);
 
   useEffect(() => {
+    if (accessStatus !== 'allowed') return;
     installGlobalErrorTelemetry();
     trackTelemetry('session_ping', { level: selectedLevel, section: 'learn' });
-  }, []);
+  }, [accessStatus]);
 
   useEffect(() => {
     if (!showAdminEntry && adminOpen) {
@@ -82,6 +84,10 @@ function MainApp() {
   const nextLesson = activeLesson
     ? LESSONS[LESSONS.findIndex((l) => l.id === activeLesson.id) + 1]
     : undefined;
+
+  if (accessStatus !== 'allowed') {
+    return <AccessGate />;
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">

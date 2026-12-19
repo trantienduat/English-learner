@@ -2,452 +2,509 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createApp, TtsRateLimitError } from '../server/app.ts';
-import {
-  buildAdminTelemetrySnapshot,
-  verifyFirebaseAdminBearer,
-} from '../server/telemetry.ts';
+import { createApp } from '../server/app.ts';
+import { createDatabase, type AppDatabase } from '../server/db.ts';
+import { SESSION_COOKIE_NAME } from '../server/auth.ts';
 
-async function startTestServer(
-  options: Parameters<typeof createApp>[0]
-): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+async function startTestServer(options?: {
+  localTtsUrlOverride?: string;
+  localWhisperUrlOverride?: string;
+}): Promise<{
+  baseUrl: string;
+  db: AppDatabase;
+  close: () => Promise<void>;
+}> {
+  const db = createDatabase(':memory:');
   const app = await createApp({
     enableVite: false,
-    isolatedForTest: true,
-    hasGeminiApiKey: () => true,
-    ...options,
+    db,
+    localTtsUrlOverride: options?.localTtsUrlOverride ?? '',
+    localWhisperUrlOverride: options?.localWhisperUrlOverride ?? '',
   });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () =>
-      new Promise<void>((resolve, reject) =>
+    db,
+    close: async () => {
+      await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve()))
-      ),
+      );
+      db.close();
+    },
   };
 }
 
 function makeFakeWav(tag: string): Buffer {
   const header = Buffer.from(`RIFF....WAVE${tag}`);
-  return Buffer.concat([header, Buffer.alloc(128, 1)]);
+  return Buffer.concat([header, Buffer.alloc(160, 1)]);
 }
 
-test('POST /api/tts validates input, serves WAV, caches in RAM, and honors cacheOnly prefetch', async () => {
-  let synthCalls = 0;
-  const srv = await startTestServer({
-    ttsSynthesizer: async (text) => {
-      synthCalls += 1;
-      return makeFakeWav(text);
-    },
+function makeSessionCookie(
+  db: AppDatabase,
+  user: {
+    uid: string;
+    email: string;
+    displayName: string;
+    role: 'admin' | 'member';
+  }
+): string {
+  const { rawToken } = db.createSession({
+    uid: user.uid,
+    email: user.email,
+    displayName: user.displayName,
+    photoURL: '',
+    role: user.role,
+    ttlMs: 3600_000,
   });
+  return `${SESSION_COOKIE_NAME}=${rawToken}`;
+}
 
+test('Private allowlist & instant session revocation work end-to-end on SQLite', async () => {
+  const srv = await startTestServer();
   try {
-    // 1. Empty text -> 400
-    const badRes = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: '   ' }),
-    });
-    assert.equal(badRes.status, 400);
+    // 1. Unauthenticated caller -> 401 on protected member & admin routes
+    const unauthState = await fetch(`${srv.baseUrl}/api/me/state`);
+    assert.equal(unauthState.status, 401);
+    const unauthAdmin = await fetch(`${srv.baseUrl}/api/admin/members`);
+    assert.equal(unauthAdmin.status, 401);
 
-    // 2. cacheOnly on cold text -> 204 (0 API calls!)
-    const coldPrefetch = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Hello teacher', cacheOnly: true }),
-    });
-    assert.equal(coldPrefetch.status, 204);
-    assert.equal(synthCalls, 0);
-
-    // 3. Normal request -> 200 audio/wav (1 API call)
-    const first = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Hello teacher' }),
-    });
-    assert.equal(first.status, 200);
-    assert.equal(first.headers.get('content-type'), 'audio/wav');
-    assert.equal(first.headers.get('x-tts-source'), 'api');
-    assert.ok((await first.arrayBuffer()).byteLength > 64);
-    assert.equal(synthCalls, 1);
-
-    // 4. Repeat request -> 200 from mem_cache (still 1 API call)
-    const second = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Hello teacher' }),
-    });
-    assert.equal(second.status, 200);
-    assert.equal(second.headers.get('x-tts-source'), 'mem_cache');
-    assert.equal(synthCalls, 1);
-
-    // 5. cacheOnly on warm text -> 200 from mem_cache!
-    const warmPrefetch = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Hello teacher', cacheOnly: true }),
-    });
-    assert.equal(warmPrefetch.status, 200);
-    assert.equal(warmPrefetch.headers.get('x-tts-source'), 'mem_cache');
-  } finally {
-    await srv.close();
-  }
-});
-
-test('POST /api/tts seamlessly serves real fallback MP3 when Gemini hits 429 and caches it', async () => {
-  let geminiCalls = 0;
-  let fallbackCalls = 0;
-  const srv = await startTestServer({
-    ttsSynthesizer: async () => {
-      geminiCalls += 1;
-      throw new TtsRateLimitError(300, '429 Rate limit exceeded');
-    },
-    fallbackTtsSynthesizer: async (text) => {
-      fallbackCalls += 1;
-      return Buffer.concat([Buffer.from(`ID3-MP3-${text}`), Buffer.alloc(128, 2)]);
-    },
-  });
-
-  try {
-    // 1. Gemini 429 -> seamlessly falls back to MP3 (200 audio/mpeg!)
-    const r1 = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Good morning' }),
-    });
-    assert.equal(r1.status, 200);
-    assert.equal(r1.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(r1.headers.get('x-tts-source'), 'fallback_mp3');
-    assert.equal(geminiCalls, 1);
-    assert.equal(fallbackCalls, 1);
-
-    // 2. Second uncached phrase skips Gemini during cooldown -> straight to fallback MP3!
-    const r2 = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'How are you' }),
-    });
-    assert.equal(r2.status, 200);
-    assert.equal(r2.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(geminiCalls, 1, 'Circuit breaker should skip Gemini during cooldown');
-    assert.equal(fallbackCalls, 2);
-
-    // 3. Repeat phrase served from RAM cache with 0 upstream calls!
-    const r3 = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Good morning' }),
-    });
-    assert.equal(r3.status, 200);
-    assert.equal(r3.headers.get('x-tts-source'), 'mem_cache');
-    assert.equal(fallbackCalls, 2);
-  } finally {
-    await srv.close();
-  }
-});
-
-test('POST /api/tts opens fast 429 circuit breaker when fallback is unavailable while still serving cached audio', async () => {
-  let synthCalls = 0;
-  let shouldRateLimit = false;
-  const srv = await startTestServer({
-    ttsSynthesizer: async (text) => {
-      synthCalls += 1;
-      if (shouldRateLimit) {
-        throw new TtsRateLimitError(300, '429 Rate limit exceeded');
-      }
-      return makeFakeWav(text);
-    },
-    fallbackTtsSynthesizer: null,
-  });
-
-  try {
-    // Prime one cached phrase before rate limit
-    const okRes = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Cached phrase' }),
-    });
-    assert.equal(okRes.status, 200);
-    assert.equal(synthCalls, 1);
-
-    // Trigger upstream 429
-    shouldRateLimit = true;
-    const rl1 = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Uncached phrase one' }),
-    });
-    assert.equal(rl1.status, 429);
-    assert.ok(Number(rl1.headers.get('retry-after')) >= 60);
-    assert.equal(synthCalls, 2);
-
-    // Second uncached phrase MUST fail fast from circuit breaker WITHOUT calling upstream again
-    const t0 = Date.now();
-    const rl2 = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Uncached phrase two' }),
-    });
-    const elapsed = Date.now() - t0;
-    assert.equal(rl2.status, 429);
-    assert.equal(synthCalls, 2, 'Circuit breaker should skip upstream call');
-    assert.ok(elapsed < 200, `Expected fast fail <200ms, got ${elapsed}ms`);
-
-    // Previously cached phrase MUST STILL return 200 audio/wav during cooldown!
-    const stillCached = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Cached phrase' }),
-    });
-    assert.equal(stillCached.status, 200);
-    assert.equal(stillCached.headers.get('x-tts-source'), 'mem_cache');
-  } finally {
-    await srv.close();
-  }
-});
-
-test('POST /api/pronunciation-score enforces input validation before calling Gemini', async () => {
-  const srv = await startTestServer({});
-  try {
-    const missingText = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetText: '', mimeType: 'audio/webm', audioBase64: 'a'.repeat(200) }),
-    });
-    assert.equal(missingText.status, 400);
-
-    const badMime = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        targetText: 'Hello',
-        mimeType: 'application/x-executable',
-        audioBase64: 'a'.repeat(200),
-      }),
-    });
-    assert.equal(badMime.status, 400);
-
-    const tooShort = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        targetText: 'Hello',
-        mimeType: 'audio/webm',
-        audioBase64: 'tiny',
-      }),
-    });
-    assert.equal(tooShort.status, 400);
-  } finally {
-    await srv.close();
-  }
-});
-
-test('Telemetry ingestion validates event allowlist and admin endpoints reject unauthenticated/forged tokens', async () => {
-  const srv = await startTestServer({});
-  try {
-    // Valid anonymous telemetry event -> 202
-    const goodEv = await fetch(`${srv.baseUrl}/api/telemetry/event`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        eventType: 'session_ping',
-        sessionId: 'test_session_1234',
-        level: 'A0',
-      }),
-    });
-    assert.equal(goodEv.status, 202);
-
-    // Invalid telemetry eventType -> 400
-    const badEv = await fetch(`${srv.baseUrl}/api/telemetry/event`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ eventType: 'malicious_event' }),
-    });
-    assert.equal(badEv.status, 400);
-
-    // Admin telemetry without auth -> 401
-    const noAuth = await fetch(`${srv.baseUrl}/api/admin/telemetry`);
-    assert.equal(noAuth.status, 401);
-
-    // Admin clear-errors without auth -> 401
-    const noAuthClear = await fetch(
-      `${srv.baseUrl}/api/admin/telemetry/clear-errors`,
-      { method: 'POST' }
-    );
-    assert.equal(noAuthClear.status, 401);
-
-    // Forged JWT (unsigned/fake signature) -> 401
-    const fakeHeader = Buffer.from(
-      JSON.stringify({ alg: 'RS256', kid: 'nonexistent-kid' })
-    ).toString('base64url');
-    const fakePayload = Buffer.from(
-      JSON.stringify({
-        aud: 'secret-zucchini-b3x0l',
-        iss: 'https://securetoken.google.com/secret-zucchini-b3x0l',
-        sub: 'fake-uid',
-        exp: Math.floor(Date.now() / 1000) + 3600,
-        iat: Math.floor(Date.now() / 1000) - 10,
-        email: 'trantienduat98@gmail.com',
-        email_verified: true,
-      })
-    ).toString('base64url');
-    const forgedToken = `${fakeHeader}.${fakePayload}.ZmFrZXNpZ25hdHVyZQ`;
-
-    const forgedRes = await fetch(`${srv.baseUrl}/api/admin/telemetry`, {
-      headers: { Authorization: `Bearer ${forgedToken}` },
-    });
-    assert.equal(forgedRes.status, 401);
-
-    const directVerify = await verifyFirebaseAdminBearer(`Bearer ${forgedToken}`);
-    assert.equal(directVerify.ok, false);
-    assert.equal(directVerify.status, 401);
-
-    // Snapshot structure, API usage breakdown & cooldown alerts check
-    const snap = buildAdminTelemetrySnapshot({
-      ttsDiskFileCount: 5,
-      patternCacheSize: 2,
-      ttsCooldownUntilMs: Date.now() + 60_000,
-      pronCooldownUntilMs: Date.now() + 120_000,
-      hasGeminiApiKey: true,
-    });
-    assert.equal(snap.tts.diskFileCount, 5);
-    assert.equal(snap.pronunciation.patternCacheSize, 2);
-    assert.equal(snap.apiUsage.hasGeminiApiKey, true);
-    assert.equal(snap.apiUsage.services.length, 3);
-    assert.deepEqual(
-      snap.apiUsage.services.map((s) => s.id),
-      ['gemini-tts', 'gemini-pronunciation', 'fallback-mp3']
-    );
-    assert.equal(snap.apiUsage.services[0].status, 'cooldown');
-    assert.equal(snap.apiUsage.services[1].status, 'cooldown');
-    assert.equal(snap.apiUsage.services[2].status, 'active');
-    assert.ok(
-      typeof snap.apiUsage.today.totalGeminiCalls === 'number' &&
-        typeof snap.apiUsage.totals.totalServerRequests === 'number',
-      'Expected numeric today & total API usage counters'
-    );
-    assert.ok(
-      snap.alerts.some((a) => a.message.includes('Gemini TTS')),
-      'Expected TTS cooldown info alert in admin snapshot'
-    );
-    assert.ok(
-      snap.alerts.some((a) => a.message.includes('chấm phát âm')),
-      'Expected pronunciation cooldown info alert in admin snapshot'
-    );
-
-    const noKeySnap = buildAdminTelemetrySnapshot({
-      ttsDiskFileCount: 0,
-      patternCacheSize: 0,
-      hasGeminiApiKey: false,
-    });
-    assert.equal(noKeySnap.apiUsage.hasGeminiApiKey, false);
-    assert.equal(noKeySnap.apiUsage.services[0].status, 'unconfigured');
-    assert.equal(noKeySnap.apiUsage.services[1].status, 'unconfigured');
-    assert.equal(noKeySnap.apiUsage.services[2].status, 'active');
-    assert.ok(
-      noKeySnap.alerts.some((a) => a.message.includes('GEMINI_API_KEY')),
-      'Expected missing GEMINI_API_KEY info alert'
-    );
-  } finally {
-    await srv.close();
-  }
-});
-
-test('POST /api/pronunciation-score opens fast 429 circuit breaker on upstream quota exhaustion', async () => {
-  let scorerCalls = 0;
-  const srv = await startTestServer({
-    pronunciationScorer: async () => {
-      scorerCalls += 1;
-      throw new TtsRateLimitError(300, '429 Resource exhausted');
-    },
-  });
-
-  try {
-    const payload = JSON.stringify({
-      targetText: 'Good morning teacher',
-      mimeType: 'audio/webm',
-      audioBase64: 'A'.repeat(240),
+    // 2. Non-allowlisted signed-in user -> /api/auth/me says allowed:false, member APIs return 403
+    const outsiderCookie = makeSessionCookie(srv.db, {
+      uid: 'g_outsider_1',
+      email: 'friend@gmail.com',
+      displayName: 'Ban Moi',
+      role: 'member',
     });
 
-    const r1 = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
+    const meDeniedRes = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: outsiderCookie },
     });
-    assert.equal(r1.status, 429);
-    assert.ok(Number(r1.headers.get('retry-after')) >= 60);
-    const body1 = (await r1.json()) as {
-      error?: string;
-      upstreamRateLimited?: boolean;
+    assert.equal(meDeniedRes.status, 200);
+    const meDenied = (await meDeniedRes.json()) as {
+      authenticated: boolean;
+      user: { allowed: boolean; email: string };
     };
-    assert.equal(body1.error, 'quota_exceeded');
-    assert.equal(body1.upstreamRateLimited, true);
-    assert.equal(scorerCalls, 1);
+    assert.equal(meDenied.authenticated, true);
+    assert.equal(meDenied.user.allowed, false);
 
-    // Second request must fail fast via cooldown circuit breaker without invoking Gemini again
-    const t0 = Date.now();
-    const r2 = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
+    const stateDenied = await fetch(`${srv.baseUrl}/api/me/state`, {
+      headers: { Cookie: outsiderCookie },
     });
-    const elapsed = Date.now() - t0;
-    assert.equal(r2.status, 429);
-    const body2 = (await r2.json()) as { upstreamRateLimited?: boolean };
-    assert.equal(body2.upstreamRateLimited, true);
-    assert.equal(scorerCalls, 1, 'Circuit breaker should skip upstream Gemini call');
-    assert.ok(elapsed < 200, `Expected fast fail <200ms, got ${elapsed}ms`);
+    assert.equal(stateDenied.status, 403);
+    const deniedBody = (await stateDenied.json()) as { error?: string };
+    assert.ok(deniedBody.error?.includes('quản trị viên'));
+
+    // 3. Admin adds friend@gmail.com -> user IMMEDIATELY gains access (200)
+    const adminCookie = makeSessionCookie(srv.db, {
+      uid: 'g_admin_1',
+      email: 'trantienduat98@gmail.com',
+      displayName: 'Admin',
+      role: 'admin',
+    });
+
+    const addRes = await fetch(`${srv.baseUrl}/api/admin/members`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        emails: ['friend@gmail.com'],
+        note: 'Nhom hoc A',
+      }),
+    });
+    assert.equal(addRes.status, 201);
+
+    const stateAllowed = await fetch(`${srv.baseUrl}/api/me/state`, {
+      headers: { Cookie: outsiderCookie },
+    });
+    assert.equal(stateAllowed.status, 200);
+
+    // 4. Non-admin member cannot call admin endpoints (403)
+    const memberAdminAttempt = await fetch(`${srv.baseUrl}/api/admin/members`, {
+      headers: { Cookie: outsiderCookie },
+    });
+    assert.equal(memberAdminAttempt.status, 403);
+
+    // 5. Admin revokes friend@gmail.com -> sessions deleted immediately -> 401!
+    const revokeRes = await fetch(
+      `${srv.baseUrl}/api/admin/members/${encodeURIComponent('friend@gmail.com')}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: srv.baseUrl },
+      }
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const stateAfterRevoke = await fetch(`${srv.baseUrl}/api/me/state`, {
+      headers: { Cookie: outsiderCookie },
+    });
+    assert.equal(stateAfterRevoke.status, 401);
   } finally {
     await srv.close();
   }
 });
 
-test('App stays fully functional without GEMINI_API_KEY (health OK, TTS uses MP3 fallback, pronunciation returns clean 503)', async () => {
-  let geminiCalls = 0;
-  let fallbackCalls = 0;
+test('CSRF Origin validation rejects cross-site mutations and OAuth callback rejects invalid state', async () => {
+  const srv = await startTestServer();
+  try {
+    const adminCookie = makeSessionCookie(srv.db, {
+      uid: 'g_admin_csrf',
+      email: 'trantienduat98@gmail.com',
+      displayName: 'Admin',
+      role: 'admin',
+    });
+
+    // Cross-site Origin on POST mutation -> 403
+    const crossSiteRes = await fetch(`${srv.baseUrl}/api/words`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: 'https://evil-site.example',
+      },
+      body: JSON.stringify({ term: 'hello', meaning: 'xin chao' }),
+    });
+    assert.equal(crossSiteRes.status, 403);
+
+    // OAuth callback without valid state/cookie -> 400 HTML
+    const badCallback = await fetch(
+      `${srv.baseUrl}/auth/callback?code=fake&state=tampered`
+    );
+    assert.equal(badCallback.status, 400);
+    const html = await badCallback.text();
+    assert.ok(html.includes('OAUTH_AUTH_ERROR'));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Full learning, vocabulary, study groups, and friends lifecycle persists in SQLite', async () => {
+  const srv = await startTestServer();
+  try {
+    srv.db.addAllowedMember('alice@gmail.com', 'Alice', 'trantienduat98@gmail.com');
+    srv.db.addAllowedMember('bob@gmail.com', 'Bob', 'trantienduat98@gmail.com');
+
+    const aliceCookie = makeSessionCookie(srv.db, {
+      uid: 'g_alice',
+      email: 'alice@gmail.com',
+      displayName: 'Alice',
+      role: 'member',
+    });
+    const bobCookie = makeSessionCookie(srv.db, {
+      uid: 'g_bob',
+      email: 'bob@gmail.com',
+      displayName: 'Bob',
+      role: 'member',
+    });
+
+    // Initial state bootstrap creates profiles & friend codes
+    const aliceInit = (await (
+      await fetch(`${srv.baseUrl}/api/me/state`, {
+        headers: { Cookie: aliceCookie },
+      })
+    ).json()) as { myFriendCode: string; profile: { xp: number } };
+    const bobInit = (await (
+      await fetch(`${srv.baseUrl}/api/me/state`, {
+        headers: { Cookie: bobCookie },
+      })
+    ).json()) as { myFriendCode: string };
+
+    assert.ok(aliceInit.myFriendCode.startsWith('FR'));
+    assert.ok(bobInit.myFriendCode.startsWith('FR'));
+
+    // Complete lesson -> XP + streak + attempt saved
+    const completeRes = await fetch(`${srv.baseUrl}/api/me/lessons/complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ lessonId: 'u1_l1', score: 95, xpEarned: 50 }),
+    });
+    assert.equal(completeRes.status, 200);
+    const completed = (await completeRes.json()) as {
+      profile: { xp: number; streakDays: number; completedLessonIds: string[] };
+    };
+    assert.equal(completed.profile.xp, 50);
+    assert.equal(completed.profile.streakDays, 1);
+    assert.ok(completed.profile.completedLessonIds.includes('u1_l1'));
+
+    // Vocabulary CRUD
+    const wordCreateRes = await fetch(`${srv.baseUrl}/api/words`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        term: 'coffee',
+        ipa: '/ˈkɒfi/',
+        meaning: 'cà phê',
+        example: 'I drink coffee.',
+        category: 'food',
+      }),
+    });
+    assert.equal(wordCreateRes.status, 201);
+    const createdWord = (await wordCreateRes.json()) as { word: { id: string } };
+
+    const masteryRes = await fetch(
+      `${srv.baseUrl}/api/words/${createdWord.word.id}/mastery`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: aliceCookie,
+          Origin: srv.baseUrl,
+        },
+        body: JSON.stringify({ masteryLevel: 2 }),
+      }
+    );
+    assert.equal(masteryRes.status, 200);
+
+    // Study group: Alice creates -> Bob joins -> Bob cheers Alice
+    const groupRes = await fetch(`${srv.baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ name: 'Nhom M4', weeklyGoalXp: 300 }),
+    });
+    assert.equal(groupRes.status, 201);
+    const groupData = (await groupRes.json()) as { group: { groupId: string } };
+
+    const joinRes = await fetch(`${srv.baseUrl}/api/groups/join`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: bobCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ code: groupData.group.groupId }),
+    });
+    assert.equal(joinRes.status, 200);
+
+    const cheerRes = await fetch(
+      `${srv.baseUrl}/api/groups/${groupData.group.groupId}/members/g_alice/cheer`,
+      {
+        method: 'POST',
+        headers: { Cookie: bobCookie, Origin: srv.baseUrl },
+      }
+    );
+    assert.equal(cheerRes.status, 200);
+
+    const detailsRes = await fetch(
+      `${srv.baseUrl}/api/groups/${groupData.group.groupId}`,
+      { headers: { Cookie: aliceCookie } }
+    );
+    const details = (await detailsRes.json()) as {
+      members: Array<{ uid: string; cheers: number; xp: number }>;
+    };
+    const aliceRow = details.members.find((m) => m.uid === 'g_alice');
+    assert.equal(aliceRow?.cheers, 1);
+    assert.equal(aliceRow?.xp, 50);
+
+    // Friend request: Alice sends to Bob -> Bob accepts -> Alice appears on Bob's leaderboard
+    const reqFriend = await fetch(`${srv.baseUrl}/api/friends/request`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ code: bobInit.myFriendCode }),
+    });
+    assert.equal(reqFriend.status, 200);
+    const reqJson = (await reqFriend.json()) as {
+      friendships: Array<{ pairId: string }>;
+    };
+    const pairId = reqJson.friendships[0].pairId;
+
+    const acceptRes = await fetch(
+      `${srv.baseUrl}/api/friends/${encodeURIComponent(pairId)}/accept`,
+      {
+        method: 'POST',
+        headers: { Cookie: bobCookie, Origin: srv.baseUrl },
+      }
+    );
+    assert.equal(acceptRes.status, 200);
+    const accepted = (await acceptRes.json()) as {
+      acceptedFriends: Array<{ uid: string; xp: number }>;
+    };
+    assert.equal(accepted.acceptedFriends.length, 1);
+    assert.equal(accepted.acceptedFriends[0].uid, 'g_alice');
+    assert.equal(accepted.acceptedFriends[0].xp, 50);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Local Kokoro TTS & Whisper STT integrations work with caching and graceful offline fallback', async () => {
+  let kokoroCalls = 0;
+  let whisperCalls = 0;
+
+  // Spin up lightweight mock local Kokoro + Whisper sidecars on loopback
+  const kokoroMock = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === '/tts' && req.method === 'POST') {
+      kokoroCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'audio/wav' });
+      res.end(makeFakeWav(`kokoro-${kokoroCalls}`));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const whisperMock = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === '/inference' && req.method === 'POST') {
+      whisperCalls += 1;
+      // Drain body then return JSON transcript
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ text: 'Good morning teacher' }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => kokoroMock.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => whisperMock.listen(0, '127.0.0.1', r)),
+  ]);
+  const kokoroUrl = `http://127.0.0.1:${(kokoroMock.address() as AddressInfo).port}`;
+  const whisperUrl = `http://127.0.0.1:${(whisperMock.address() as AddressInfo).port}`;
+
   const srv = await startTestServer({
-    hasGeminiApiKey: () => false,
-    ttsSynthesizer: async () => {
-      geminiCalls += 1;
-      return makeFakeWav('should-not-run');
-    },
-    fallbackTtsSynthesizer: async (text) => {
-      fallbackCalls += 1;
-      return Buffer.concat([Buffer.from(`ID3-NOKEY-${text}`), Buffer.alloc(128, 3)]);
-    },
+    localTtsUrlOverride: kokoroUrl,
+    localWhisperUrlOverride: whisperUrl,
   });
 
   try {
-    const health = await fetch(`${srv.baseUrl}/api/health`);
-    assert.equal(health.status, 200);
-    const healthBody = (await health.json()) as { ok?: boolean };
-    assert.equal(healthBody.ok, true);
-
-    const ttsRes = await fetch(`${srv.baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Welcome to English class' }),
+    const adminCookie = makeSessionCookie(srv.db, {
+      uid: 'g_admin_ai',
+      email: 'trantienduat98@gmail.com',
+      displayName: 'Admin',
+      role: 'admin',
     });
-    assert.equal(ttsRes.status, 200);
-    assert.equal(ttsRes.headers.get('content-type'), 'audio/mpeg');
-    assert.equal(ttsRes.headers.get('x-tts-source'), 'fallback_mp3');
-    assert.equal(geminiCalls, 0);
-    assert.equal(fallbackCalls, 1);
 
-    const pronRes = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
+    // 1. Health reports both local M4 AI sidecars active
+    const health = (await (await fetch(`${srv.baseUrl}/api/health`)).json()) as {
+      ok: boolean;
+      localAi: { kokoroTts: string; whisperStt: string };
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.localAi.kokoroTts, 'active');
+    assert.equal(health.localAi.whisperStt, 'active');
+
+    // 2. Cold cacheOnly TTS -> 204 (0 Kokoro calls)
+    const uniquePhrase = `Self hosted M4 phrase ${Date.now()}`;
+    const cold = await fetch(`${srv.baseUrl}/api/tts`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ text: uniquePhrase, cacheOnly: true }),
+    });
+    assert.equal(cold.status, 204);
+    assert.equal(kokoroCalls, 0);
+
+    // 3. Real TTS call -> Kokoro WAV (1 call), repeat -> memory cache (still 1 call)
+    const tts1 = await fetch(`${srv.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ text: uniquePhrase }),
+    });
+    assert.equal(tts1.status, 200);
+    assert.equal(tts1.headers.get('content-type'), 'audio/wav');
+    assert.equal(tts1.headers.get('x-tts-source'), 'local-kokoro');
+    assert.equal(kokoroCalls, 1);
+
+    const tts2 = await fetch(`${srv.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ text: uniquePhrase }),
+    });
+    assert.equal(tts2.status, 200);
+    assert.equal(tts2.headers.get('x-tts-source'), 'memory-cache');
+    assert.equal(kokoroCalls, 1);
+
+    // 4. Local Whisper pronunciation scoring (WAV input bypasses ffmpeg cleanly)
+    const fakeWavB64 = makeFakeWav('speech-sample').toString('base64');
+    const pron1 = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
       body: JSON.stringify({
-        targetText: 'Welcome to English class',
-        mimeType: 'audio/webm',
-        audioBase64: 'B'.repeat(240),
+        targetText: 'Good morning teacher',
+        clientTranscript: `good morning teacher ${Date.now()}`,
+        mimeType: 'audio/wav',
+        audioBase64: fakeWavB64,
       }),
     });
-    assert.equal(pronRes.status, 503);
+    assert.equal(pron1.status, 200);
+    const pronJson = (await pron1.json()) as {
+      score: number;
+      transcript: string;
+      source: string;
+    };
+    assert.equal(pronJson.score, 100);
+    assert.equal(pronJson.transcript, 'Good morning teacher');
+    assert.equal(pronJson.source, 'deep');
+    assert.equal(whisperCalls, 1);
+
+    // 5. Repeat identical target+transcript -> pattern cache hit (0 Whisper calls)
+    const pron2 = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        targetText: 'Good morning teacher',
+        clientTranscript: 'Good morning teacher',
+        mimeType: 'audio/wav',
+        audioBase64: fakeWavB64,
+      }),
+    });
+    assert.equal(pron2.status, 200);
+    const pron2Json = (await pron2.json()) as { source: string };
+    assert.equal(pron2Json.source, 'cache');
+    assert.equal(whisperCalls, 1);
   } finally {
     await srv.close();
+    kokoroMock.close();
+    whisperMock.close();
   }
 });
-

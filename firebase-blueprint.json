@@ -211,40 +211,76 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AllowedMember": {
+      "title": "AllowedMember",
+      "description": "Allowlisted Google email authorized by an admin to sign in and use the private LingoStep workspace.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$",
+          "description": "Lowercase normalized Google email matching the document ID."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional member display name or team note entered by admin."
+        },
+        "addedBy": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$",
+          "description": "Verified admin email that granted access."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the member was allowlisted."
+        }
+      },
+      "required": ["email", "note", "addedBy", "createdAt"]
     }
   },
   "firestore": {
+    "/allowedMembers/{emailKey}": {
+      "schema": { "$ref": "#/entities/AllowedMember" },
+      "description": "Admin-managed member email allowlist gating all application sign-ins and Firestore reads/writes."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private learner progress and preferences document, strictly readable and writable only by the authenticated owner."
+      "description": "Private learner progress and preferences document, strictly readable and writable only by the allowlisted authenticated owner."
     },
     "/users/{userId}/savedWords/{wordId}": {
       "schema": { "$ref": "#/entities/SavedWord" },
-      "description": "Personal vocabulary notebook entries owned by the parent user."
+      "description": "Personal vocabulary notebook entries owned by the allowlisted parent user."
     },
     "/users/{userId}/lessonAttempts/{attemptId}": {
       "schema": { "$ref": "#/entities/LessonAttempt" },
-      "description": "Immutable history of completed lesson quiz attempts owned by the parent user."
+      "description": "Immutable history of completed lesson quiz attempts owned by the allowlisted parent user."
     },
     "/users/{userId}/memberships/{groupId}": {
       "schema": { "$ref": "#/entities/UserGroupMembership" },
-      "description": "Private list of friend competition groups the user has created or joined."
+      "description": "Private list of friend competition groups the allowlisted user has created or joined."
     },
     "/groups/{groupId}": {
       "schema": { "$ref": "#/entities/StudyGroup" },
-      "description": "Friend competition study group keyed by uppercase invite code (single-doc get by code only; list denied)."
+      "description": "Friend competition study group keyed by uppercase invite code (single-doc get by allowlisted member only; list denied)."
     },
     "/groups/{groupId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/GroupMember" },
-      "description": "Live XP leaderboard entries for members of a study group, gated by group membership."
+      "description": "Live XP leaderboard entries for members of a study group, gated by allowlist and group membership."
     },
     "/friendCodes/{friendCode}": {
       "schema": { "$ref": "#/entities/FriendCodeCard" },
-      "description": "Non-PII learner card keyed by unique friend code (single-doc get by exact code only; list denied)."
+      "description": "Non-PII learner card keyed by unique friend code (single-doc get by exact code for allowlisted members only; list denied)."
     },
     "/friendships/{pairId}": {
       "schema": { "$ref": "#/entities/Friendship" },
-      "description": "Pending friend requests and accepted friendships accessible strictly to the two participating users."
+      "description": "Pending friend requests and accepted friendships accessible strictly to the two participating allowlisted users."
     }
   }
 }
