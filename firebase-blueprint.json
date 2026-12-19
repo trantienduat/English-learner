@@ -1,0 +1,250 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Learner progress profile, preferences, streak, XP, and mastered curriculum references for a single owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated Firebase user UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Learner display name shown in greeting and leaderboards."
+        },
+        "xp": {
+          "type": "integer",
+          "description": "Total experience points earned across lessons, reading, and grammar (0 to 1000000)."
+        },
+        "streakDays": {
+          "type": "integer",
+          "description": "Consecutive active study days (0 to 3650)."
+        },
+        "lastStudyDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+          "description": "Last active study date in YYYY-MM-DD format or empty string."
+        },
+        "dailyGoalMinutes": {
+          "type": "integer",
+          "description": "Learner daily study goal in minutes (5 to 120)."
+        },
+        "speechRate": {
+          "type": "number",
+          "description": "Preferred Web Speech pronunciation speed multiplier (0.5 to 1.5)."
+        },
+        "completedLessonIds": {
+          "type": "array",
+          "description": "Bounded list of up to 50 completed curriculum lesson IDs."
+        },
+        "masteredWordIds": {
+          "type": "array",
+          "description": "Bounded list of up to 200 mastered curriculum vocabulary or reading/grammar IDs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "xp",
+        "streakDays",
+        "lastStudyDate",
+        "dailyGoalMinutes",
+        "speechRate",
+        "completedLessonIds",
+        "masteredWordIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedWord": {
+      "title": "SavedWord",
+      "description": "A bookmarked curriculum word or learner-created English vocabulary card stored in the learner's personal notebook.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "term": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ipa": { "type": "string", "maxLength": 80 },
+        "meaning": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "example": { "type": "string", "maxLength": 240 },
+        "category": {
+          "type": "string",
+          "enum": ["greetings", "numbers", "family", "food", "travel", "daily", "work", "plans", "custom"]
+        },
+        "masteryLevel": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "term",
+        "ipa",
+        "meaning",
+        "example",
+        "category",
+        "masteryLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LessonAttempt": {
+      "title": "LessonAttempt",
+      "description": "Immutable record of a completed lesson quiz attempt.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "score": { "type": "integer" },
+        "xpEarned": { "type": "integer" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "lessonId", "score", "xpEarned", "completedAt"]
+    },
+    "UserGroupMembership": {
+      "title": "UserGroupMembership",
+      "description": "Private index under a user listing which friend competition groups they belong to.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "groupName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "groupId", "groupName", "joinedAt"]
+    },
+    "StudyGroup": {
+      "title": "StudyGroup",
+      "description": "Friend competition study group keyed by its shareable uppercase invite code.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weeklyGoalXp": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "name", "creatorId", "weeklyGoalXp", "createdAt", "updatedAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Leaderboard entry for a learner participating in a friend competition group.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "xp": { "type": "integer" },
+        "streakDays": { "type": "integer" },
+        "completedLessons": { "type": "integer" },
+        "cheers": { "type": "integer" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "groupId", "displayName", "xp", "streakDays", "completedLessons", "cheers", "joinedAt", "updatedAt"]
+    },
+    "FriendCodeCard": {
+      "title": "FriendCodeCard",
+      "description": "Non-PII public learner card keyed by a unique uppercase friend code for Add Friend lookup and live friend leaderboard stats.",
+      "type": "object",
+      "properties": {
+        "friendCode": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "level": { "type": "string", "enum": ["A0", "A1", "A2"] },
+        "xp": { "type": "integer" },
+        "streakDays": { "type": "integer" },
+        "completedLessons": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["friendCode", "uid", "displayName", "level", "xp", "streakDays", "completedLessons", "createdAt", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Peer-to-peer friend request or accepted friendship between two authenticated learners.",
+      "type": "object",
+      "properties": {
+        "pairId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "users": { "type": "array", "description": "Exactly 2 UIDs participating in the friendship." },
+        "requesterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requesterName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requesterCode": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "recipientCode": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "status": { "type": "string", "enum": ["pending", "accepted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "pairId",
+        "users",
+        "requesterId",
+        "recipientId",
+        "requesterName",
+        "recipientName",
+        "requesterCode",
+        "recipientCode",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private learner progress and preferences document, strictly readable and writable only by the authenticated owner."
+    },
+    "/users/{userId}/savedWords/{wordId}": {
+      "schema": { "$ref": "#/entities/SavedWord" },
+      "description": "Personal vocabulary notebook entries owned by the parent user."
+    },
+    "/users/{userId}/lessonAttempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/LessonAttempt" },
+      "description": "Immutable history of completed lesson quiz attempts owned by the parent user."
+    },
+    "/users/{userId}/memberships/{groupId}": {
+      "schema": { "$ref": "#/entities/UserGroupMembership" },
+      "description": "Private list of friend competition groups the user has created or joined."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/StudyGroup" },
+      "description": "Friend competition study group keyed by uppercase invite code (single-doc get by code only; list denied)."
+    },
+    "/groups/{groupId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/GroupMember" },
+      "description": "Live XP leaderboard entries for members of a study group, gated by group membership."
+    },
+    "/friendCodes/{friendCode}": {
+      "schema": { "$ref": "#/entities/FriendCodeCard" },
+      "description": "Non-PII learner card keyed by unique friend code (single-doc get by exact code only; list denied)."
+    },
+    "/friendships/{pairId}": {
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Pending friend requests and accepted friendships accessible strictly to the two participating users."
+    }
+  }
+}

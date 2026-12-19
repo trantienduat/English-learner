@@ -1,0 +1,6 @@
+{
+  "name": "LingoStep — Học Tiếng Anh Cho Người Mới",
+  "description": "Ứng dụng học tiếng Anh bài bản cho người mới bắt đầu (A0–A1) với lộ trình tương tác, luyện phát âm chuẩn IPA, thẻ ghi nhớ và sổ từ vựng đồng bộ.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

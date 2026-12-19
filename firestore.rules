@@ -1,0 +1,666 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Phase 4.1: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCode(code) {
+      return code is string && code.size() >= 6 && code.size() <= 12 && code.matches('^[A-Z0-9]{6,12}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 64));
+    }
+
+    function isGroupMember(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'xp',
+          'streakDays',
+          'lastStudyDate',
+          'dailyGoalMinutes',
+          'speechRate',
+          'completedLessonIds',
+          'masteredWordIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'xp',
+          'streakDays',
+          'lastStudyDate',
+          'dailyGoalMinutes',
+          'speechRate',
+          'completedLessonIds',
+          'masteredWordIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.xp is int
+        && data.xp >= 0
+        && data.xp <= 1000000
+        && data.streakDays is int
+        && data.streakDays >= 0
+        && data.streakDays <= 3650
+        && data.lastStudyDate is string
+        && data.lastStudyDate.size() <= 10
+        && data.lastStudyDate.matches('^(\\d{4}-\\d{2}-\\d{2})?$')
+        && data.dailyGoalMinutes is int
+        && data.dailyGoalMinutes >= 5
+        && data.dailyGoalMinutes <= 120
+        && data.speechRate is number
+        && data.speechRate >= 0.5
+        && data.speechRate <= 1.5
+        && isBoundedStringList(data.completedLessonIds, 50)
+        && isBoundedStringList(data.masteredWordIds, 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedWord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'term',
+          'ipa',
+          'meaning',
+          'example',
+          'category',
+          'masteryLevel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'term',
+          'ipa',
+          'meaning',
+          'example',
+          'category',
+          'masteryLevel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.term is string
+        && data.term.size() >= 1
+        && data.term.size() <= 80
+        && data.ipa is string
+        && data.ipa.size() <= 80
+        && data.meaning is string
+        && data.meaning.size() >= 1
+        && data.meaning.size() <= 160
+        && data.example is string
+        && data.example.size() <= 240
+        && data.category is string
+        && data.category in ['greetings', 'numbers', 'family', 'food', 'travel', 'daily', 'work', 'plans', 'custom']
+        && data.masteryLevel is int
+        && data.masteryLevel >= 0
+        && data.masteryLevel <= 3
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLessonAttempt(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'lessonId',
+          'score',
+          'xpEarned',
+          'completedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'lessonId',
+          'score',
+          'xpEarned',
+          'completedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.lessonId is string
+        && data.lessonId.size() >= 1
+        && data.lessonId.size() <= 64
+        && data.lessonId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.score is int
+        && data.score >= 0
+        && data.score <= 100
+        && data.xpEarned is int
+        && data.xpEarned >= 0
+        && data.xpEarned <= 500
+        && data.completedAt is timestamp;
+    }
+
+    function isValidUserMembership(data, userId, groupId) {
+      return data.keys().hasAll(['ownerId', 'groupId', 'groupName', 'joinedAt'])
+        && data.keys().hasOnly(['ownerId', 'groupId', 'groupName', 'joinedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.groupId is string
+        && data.groupId == groupId
+        && isValidCode(data.groupId)
+        && data.groupName is string
+        && data.groupName.size() >= 1
+        && data.groupName.size() <= 60
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidStudyGroup(data, groupId) {
+      return data.keys().hasAll([
+          'groupId',
+          'name',
+          'creatorId',
+          'weeklyGoalXp',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId',
+          'name',
+          'creatorId',
+          'weeklyGoalXp',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.groupId is string
+        && data.groupId == groupId
+        && isValidCode(data.groupId)
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 60
+        && data.creatorId is string
+        && isValidId(data.creatorId)
+        && data.weeklyGoalXp is int
+        && data.weeklyGoalXp >= 50
+        && data.weeklyGoalXp <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGroupMember(data, groupId, memberId) {
+      return data.keys().hasAll([
+          'uid',
+          'groupId',
+          'displayName',
+          'xp',
+          'streakDays',
+          'completedLessons',
+          'cheers',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'groupId',
+          'displayName',
+          'xp',
+          'streakDays',
+          'completedLessons',
+          'cheers',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == memberId
+        && isValidId(data.uid)
+        && data.groupId is string
+        && data.groupId == groupId
+        && isValidCode(data.groupId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.xp is int
+        && data.xp >= 0
+        && data.xp <= 1000000
+        && data.streakDays is int
+        && data.streakDays >= 0
+        && data.streakDays <= 3650
+        && data.completedLessons is int
+        && data.completedLessons >= 0
+        && data.completedLessons <= 500
+        && data.cheers is int
+        && data.cheers >= 0
+        && data.cheers <= 100000
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendCodeCard(data, friendCode) {
+      return data.keys().hasAll([
+          'friendCode',
+          'uid',
+          'displayName',
+          'level',
+          'xp',
+          'streakDays',
+          'completedLessons',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'friendCode',
+          'uid',
+          'displayName',
+          'level',
+          'xp',
+          'streakDays',
+          'completedLessons',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.friendCode is string
+        && data.friendCode == friendCode
+        && isValidCode(data.friendCode)
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.level is string
+        && data.level in ['A0', 'A1', 'A2']
+        && data.xp is int
+        && data.xp >= 0
+        && data.xp <= 1000000
+        && data.streakDays is int
+        && data.streakDays >= 0
+        && data.streakDays <= 3650
+        && data.completedLessons is int
+        && data.completedLessons >= 0
+        && data.completedLessons <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendship(data, pairId) {
+      return data.keys().hasAll([
+          'pairId',
+          'users',
+          'requesterId',
+          'recipientId',
+          'requesterName',
+          'recipientName',
+          'requesterCode',
+          'recipientCode',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId',
+          'users',
+          'requesterId',
+          'recipientId',
+          'requesterName',
+          'recipientName',
+          'requesterCode',
+          'recipientCode',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.pairId is string
+        && data.pairId == pairId
+        && isValidId(data.pairId)
+        && data.users is list
+        && data.users.size() == 2
+        && data.users[0] is string
+        && data.users[1] is string
+        && isValidId(data.users[0])
+        && isValidId(data.users[1])
+        && data.requesterId is string
+        && isValidId(data.requesterId)
+        && data.recipientId is string
+        && isValidId(data.recipientId)
+        && data.requesterId != data.recipientId
+        && data.requesterId in data.users
+        && data.recipientId in data.users
+        && data.requesterName is string
+        && data.requesterName.size() >= 1
+        && data.requesterName.size() <= 100
+        && data.recipientName is string
+        && data.recipientName.size() >= 1
+        && data.recipientName.size() <= 100
+        && data.requesterCode is string
+        && isValidCode(data.requesterCode)
+        && data.recipientCode is string
+        && isValidCode(data.recipientCode)
+        && data.status is string
+        && data.status in ['pending', 'accepted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'xp',
+            'streakDays',
+            'lastStudyDate',
+            'completedLessonIds',
+            'masteredWordIds',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'dailyGoalMinutes',
+            'speechRate',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      match /savedWords/{wordId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(wordId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(wordId)
+          && isValidSavedWord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(wordId)
+          && isValidSavedWord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['masteryLevel', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['term', 'ipa', 'meaning', 'example', 'category', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(wordId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      match /lessonAttempts/{attemptId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(attemptId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(attemptId)
+          && isValidLessonAttempt(incoming(), userId)
+          && incoming().completedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /memberships/{groupId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidCode(groupId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidCode(groupId)
+          && isValidUserMembership(incoming(), userId, groupId)
+          && incoming().joinedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && exists(/databases/$(database)/documents/groups/$(groupId));
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidCode(groupId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    match /groups/{groupId} {
+      allow get: if isVerified() && isValidCode(groupId);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidCode(groupId)
+        && isValidStudyGroup(incoming(), groupId)
+        && incoming().creatorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidCode(groupId)
+        && isValidStudyGroup(incoming(), groupId)
+        && existing().creatorId == request.auth.uid
+        && incoming().creatorId == existing().creatorId
+        && incoming().groupId == existing().groupId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'weeklyGoalXp', 'updatedAt']);
+
+      allow delete: if isVerified()
+        && isValidCode(groupId)
+        && existing().creatorId == request.auth.uid;
+
+      match /members/{memberId} {
+        allow get: if isVerified()
+          && isValidCode(groupId)
+          && isValidId(memberId)
+          && isGroupMember(groupId);
+
+        allow list: if isVerified()
+          && isValidCode(groupId)
+          && resource.data.groupId == groupId
+          && isGroupMember(groupId);
+
+        allow create: if isVerified()
+          && isValidCode(groupId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidGroupMember(incoming(), groupId, memberId)
+          && incoming().uid == request.auth.uid
+          && incoming().cheers == 0
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/groups/$(groupId));
+
+        allow update: if isVerified()
+          && isValidCode(groupId)
+          && isValidId(memberId)
+          && isValidGroupMember(incoming(), groupId, memberId)
+          && incoming().uid == existing().uid
+          && incoming().groupId == existing().groupId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/groups/$(groupId))
+          && (
+            (
+              memberId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName',
+                'xp',
+                'streakDays',
+                'completedLessons',
+                'updatedAt'
+              ])
+            ) ||
+            (
+              memberId != request.auth.uid
+              && isGroupMember(groupId)
+              && incoming().cheers == existing().cheers + 1
+              && incoming().diff(existing()).affectedKeys().hasOnly(['cheers', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerified()
+          && isValidCode(groupId)
+          && isValidId(memberId)
+          && (
+            memberId == request.auth.uid
+            || get(/databases/$(database)/documents/groups/$(groupId)).data.creatorId == request.auth.uid
+          );
+      }
+    }
+
+    match /friendCodes/{friendCode} {
+      // Exact code lookup only (zero PII, no list scraping)
+      allow get: if isVerified() && isValidCode(friendCode);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidCode(friendCode)
+        && isValidFriendCodeCard(incoming(), friendCode)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidCode(friendCode)
+        && isValidFriendCodeCard(incoming(), friendCode)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().friendCode == existing().friendCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'level',
+          'xp',
+          'streakDays',
+          'completedLessons',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    match /friendships/{pairId} {
+      allow get: if isVerified()
+        && isValidId(pairId)
+        && request.auth.uid in existing().users;
+
+      allow list: if isVerified()
+        && request.auth.uid in resource.data.users;
+
+      allow create: if isVerified()
+        && isValidId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/friendCodes/$(incoming().requesterCode))
+        && exists(/databases/$(database)/documents/friendCodes/$(incoming().recipientCode));
+
+      allow update: if isVerified()
+        && isValidId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && existing().status == 'pending'
+        && existing().recipientId == request.auth.uid
+        && incoming().status == 'accepted'
+        && incoming().pairId == existing().pairId
+        && incoming().users == existing().users
+        && incoming().requesterId == existing().requesterId
+        && incoming().recipientId == existing().recipientId
+        && incoming().requesterName == existing().requesterName
+        && incoming().recipientName == existing().recipientName
+        && incoming().requesterCode == existing().requesterCode
+        && incoming().recipientCode == existing().recipientCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isVerified()
+        && isValidId(pairId)
+        && request.auth.uid in existing().users;
+    }
+  }
+}
