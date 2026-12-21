@@ -7,5 +7,7 @@ coverage/
 .env*
 !.env.example
 .cache/
-data/
+/data/
+/dist-server/
+/.venv-kokoro/
 

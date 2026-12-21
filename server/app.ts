@@ -70,7 +70,7 @@ function sanitizeAudioMime(raw: unknown): string | null {
   return base === 'audio/x-wav' ? 'audio/wav' : base;
 }
 
-function sanitizeText(raw: unknown): string {
+export function sanitizeText(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
@@ -87,7 +87,7 @@ function normalizePatternSegment(text: string): string {
     .trim();
 }
 
-function hashTextKey(text: string): string {
+export function hashTextKey(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
@@ -97,7 +97,10 @@ interface CachedTtsAudio {
   mimeType: 'audio/wav' | 'audio/mpeg';
 }
 
-const MAX_TTS_MEM_ENTRIES = 350;
+const parsedMemEntries = Number(process.env.TTS_MEM_CACHE_ENTRIES ?? 16);
+const MAX_TTS_MEM_ENTRIES = Number.isFinite(parsedMemEntries)
+  ? Math.max(0, Math.min(128, Math.floor(parsedMemEntries)))
+  : 16;
 const ttsCache = new Map<string, CachedTtsAudio>();
 const inFlightTts = new Map<string, Promise<CachedTtsAudio>>();
 
@@ -134,6 +137,7 @@ function writeTtsDiskCache(text: string, audio: CachedTtsAudio): void {
 }
 
 function setTtsMemCache(text: string, audio: CachedTtsAudio): void {
+  if (MAX_TTS_MEM_ENTRIES <= 0) return;
   if (ttsCache.has(text)) {
     ttsCache.delete(text);
   }
@@ -928,8 +932,16 @@ export async function createApp(options: CreateAppOptions = {}) {
       app.use(vite.middlewares);
     } else {
       const distPath = path.join(APP_ROOT, 'dist');
-      app.use(express.static(distPath));
+      app.use(
+        '/assets',
+        express.static(path.join(distPath, 'assets'), {
+          maxAge: '7d',
+          immutable: true,
+        })
+      );
+      app.use(express.static(distPath, { maxAge: '1h' }));
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }

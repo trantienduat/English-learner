@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { createApp } from '../server/app.ts';
+import { createApp, hashTextKey, sanitizeText } from '../server/app.ts';
 import { createDatabase, type AppDatabase } from '../server/db.ts';
 import { SESSION_COOKIE_NAME } from '../server/auth.ts';
 
@@ -506,5 +509,84 @@ test('Local Kokoro TTS & Whisper STT integrations work with caching and graceful
     await srv.close();
     kokoroMock.close();
     whisperMock.close();
+  }
+});
+
+test('sanitizeText and hashTextKey match TTS disk cache lookup deterministically', async () => {
+  const clean = sanitizeText('  Hello,\n\t world!   ');
+  assert.equal(clean, 'Hello, world!');
+  const hash1 = hashTextKey(clean);
+  const hash2 = hashTextKey('Hello, world!');
+  assert.equal(hash1, hash2);
+  assert.equal(hash1.length, 64);
+
+  const prevCacheDir = process.env.TTS_CACHE_DIR;
+  const prevMemEntries = process.env.TTS_MEM_CACHE_ENTRIES;
+  const tmpCacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lingostep-tts-test-'));
+  const ttsDir = path.join(tmpCacheRoot, 'tts');
+  fs.mkdirSync(ttsDir, { recursive: true });
+  const fakeWav = makeFakeWav('DISKONLY');
+  fs.writeFileSync(path.join(ttsDir, `${hash1}.wav`), fakeWav);
+
+  process.env.TTS_CACHE_DIR = tmpCacheRoot;
+  process.env.TTS_MEM_CACHE_ENTRIES = '0';
+
+  try {
+    // Re-import app module with query string to evaluate TTS_CACHE_DIR/TTS_MEM_CACHE_ENTRIES
+    const mod = await import(`../server/app.ts?diskOnly=${Date.now()}`);
+    const db = createDatabase(':memory:');
+    const app = await mod.createApp({
+      enableVite: false,
+      db,
+      localTtsUrlOverride: '',
+      localWhisperUrlOverride: '',
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const cookie = makeSessionCookie(db, {
+        uid: 'g_disk_test',
+        email: 'trantienduat98@gmail.com',
+        displayName: 'Admin',
+        role: 'admin',
+      });
+      const res1 = await fetch(`${baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookie,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ text: clean }),
+      });
+      assert.equal(res1.status, 200);
+      assert.equal(res1.headers.get('x-tts-source'), 'disk-cache');
+
+      // With TTS_MEM_CACHE_ENTRIES=0, second fetch still serves directly from disk-cache
+      const res2 = await fetch(`${baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookie,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ text: clean }),
+      });
+      assert.equal(res2.status, 200);
+      assert.equal(res2.headers.get('x-tts-source'), 'disk-cache');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+      db.close();
+    }
+  } finally {
+    if (prevCacheDir === undefined) delete process.env.TTS_CACHE_DIR;
+    else process.env.TTS_CACHE_DIR = prevCacheDir;
+    if (prevMemEntries === undefined) delete process.env.TTS_MEM_CACHE_ENTRIES;
+    else process.env.TTS_MEM_CACHE_ENTRIES = prevMemEntries;
+    fs.rmSync(tmpCacheRoot, { recursive: true, force: true });
   }
 });

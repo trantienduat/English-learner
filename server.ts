@@ -14,9 +14,10 @@ function resolvePort(): number {
 
 async function startServer() {
   const port = resolvePort();
+  const host = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
   const app = await createApp({ enableVite: true });
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`LingoStep server listening on http://0.0.0.0:${port}`);
+  app.listen(port, host, () => {
+    console.log(`LingoStep server listening on http://${host}:${port}`);
   });
 }
 

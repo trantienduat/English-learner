@@ -1,40 +1,97 @@
 """
-Local Kokoro-82M TTS server for LingoStep on Mac mini M4 (Apple Silicon).
+Local Kokoro-82M ONNX INT8 TTS server for LingoStep on Mac mini M4.
 Binds to 127.0.0.1:8880 only — never exposed directly to the internet.
 
+Features:
+- Zero PyTorch/spaCy dependency (uses kokoro-onnx + onnxruntime)
+- Lazy model loading (starts in ~30-38 MB RSS)
+- Auto-unloads ONNX weights after KOKORO_IDLE_UNLOAD_SEC seconds of inactivity
+- Exposes POST /unload for immediate memory reclamation after batch pre-warming
+
 Run manually:
-  PYTORCH_ENABLE_MPS_FALLBACK=1 uvicorn kokoro_server:app --host 127.0.0.1 --port 8880
+  uvicorn kokoro_server:app --host 127.0.0.1 --port 8880 --workers 1
 """
 
+import gc
 import io
 import os
 import threading
-import numpy as np
+import time
 import soundfile as sf
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-
-from kokoro import KPipeline  # noqa: E402
-
-SAMPLE_RATE = 24000
 DEFAULT_VOICE = os.environ.get("LOCAL_TTS_VOICE", "af_heart")
+MODEL_DIR = os.environ.get(
+    "KOKORO_MODEL_DIR",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/models")),
+)
+MODEL_PATH = os.environ.get(
+    "KOKORO_MODEL_PATH", os.path.join(MODEL_DIR, "kokoro-v1.0.int8.onnx")
+)
+VOICES_PATH = os.environ.get(
+    "KOKORO_VOICES_PATH", os.path.join(MODEL_DIR, "voices-v1.0.bin")
+)
+IDLE_UNLOAD_SEC = max(30, int(os.environ.get("KOKORO_IDLE_UNLOAD_SEC", "600")))
 
-app = FastAPI(title="LingoStep Local Kokoro TTS", version="1.0.0")
-_pipeline = None
+app = FastAPI(title="LingoStep Local Kokoro ONNX TTS", version="2.0.0")
+
+_kokoro = None
+_last_used = 0.0
+_unload_timer: threading.Timer | None = None
 _lock = threading.Lock()
 
 
-def get_pipeline() -> KPipeline:
-    global _pipeline
-    if _pipeline is None:
-        with _lock:
-            if _pipeline is None:
-                # 'a' = American English (ideal for LingoStep A0-A2)
-                _pipeline = KPipeline(lang_code="a")
-    return _pipeline
+def _model_files_ready() -> bool:
+    return os.path.isfile(MODEL_PATH) and os.path.isfile(VOICES_PATH)
+
+
+def _cancel_timer_locked() -> None:
+    global _unload_timer
+    if _unload_timer is not None:
+        _unload_timer.cancel()
+        _unload_timer = None
+
+
+def _unload_if_idle() -> None:
+    global _kokoro, _unload_timer
+    with _lock:
+        if _kokoro is None:
+            _unload_timer = None
+            return
+        if time.monotonic() - _last_used >= IDLE_UNLOAD_SEC - 1:
+            _kokoro = None
+            _unload_timer = None
+            gc.collect()
+            return
+        remaining = max(5.0, IDLE_UNLOAD_SEC - (time.monotonic() - _last_used))
+        _unload_timer = threading.Timer(remaining, _unload_if_idle)
+        _unload_timer.daemon = True
+        _unload_timer.start()
+
+
+def _schedule_unload_locked() -> None:
+    global _unload_timer
+    _cancel_timer_locked()
+    timer = threading.Timer(IDLE_UNLOAD_SEC, _unload_if_idle)
+    timer.daemon = True
+    timer.start()
+    _unload_timer = timer
+
+
+def _ensure_model_locked():
+    global _kokoro
+    if _kokoro is None:
+        if not _model_files_ready():
+            raise HTTPException(
+                status_code=503,
+                detail="Kokoro ONNX model files missing",
+            )
+        from kokoro_onnx import Kokoro
+
+        _kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+    return _kokoro
 
 
 class TtsRequest(BaseModel):
@@ -52,29 +109,44 @@ class OpenAiSpeechRequest(BaseModel):
 
 
 def synthesize_wav(text: str, voice: str, speed: float) -> bytes:
+    global _last_used
     clean_text = " ".join(text.strip().split())
     if not clean_text:
         raise HTTPException(status_code=400, detail="Empty text")
 
-    pipeline = get_pipeline()
-    chunks = []
     with _lock:
-        for _, _, audio in pipeline(clean_text, voice=voice, speed=speed):
-            if audio is not None and len(audio) > 0:
-                chunks.append(np.asarray(audio, dtype=np.float32))
+        kokoro = _ensure_model_locked()
+        samples, sample_rate = kokoro.create(
+            clean_text,
+            voice=voice,
+            speed=speed,
+            lang="en-us",
+        )
+        _last_used = time.monotonic()
+        _schedule_unload_locked()
 
-    if not chunks:
+    if samples is None or len(samples) == 0:
         raise HTTPException(status_code=500, detail="No audio generated")
 
-    waveform = np.concatenate(chunks)
     buf = io.BytesIO()
-    sf.write(buf, waveform, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+    sf.write(buf, samples, sample_rate, format="WAV", subtype="PCM_16")
     return buf.getvalue()
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "engine": "kokoro-82m", "voice": DEFAULT_VOICE}
+    if not _model_files_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Kokoro ONNX model files missing",
+        )
+    return {
+        "ok": True,
+        "engine": "kokoro-onnx-int8",
+        "voice": DEFAULT_VOICE,
+        "loaded": _kokoro is not None,
+        "idleUnloadSec": IDLE_UNLOAD_SEC,
+    }
 
 
 @app.post("/tts")
@@ -87,3 +159,13 @@ def tts(req: TtsRequest):
 def openai_speech(req: OpenAiSpeechRequest):
     wav_bytes = synthesize_wav(req.input, req.voice, req.speed)
     return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@app.post("/unload")
+def unload():
+    global _kokoro
+    with _lock:
+        _cancel_timer_locked()
+        _kokoro = None
+        gc.collect()
+    return {"ok": True, "loaded": False}
