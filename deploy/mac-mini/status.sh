@@ -4,13 +4,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUNTIME_ROOT="${LINGOSTEP_RUNTIME_DIR:-$REPO_ROOT}"
 
-# Auto-detect internal SSD runtime mirror if installed there
-if [ -z "${LINGOSTEP_RUNTIME_DIR:-}" ] && [ -f "$HOME/Library/LaunchAgents/com.lingostep.web.plist" ]; then
-  if grep -q "$HOME/.local/share/lingostep" "$HOME/Library/LaunchAgents/com.lingostep.web.plist" 2>/dev/null; then
-    RUNTIME_ROOT="$HOME/.local/share/lingostep"
-  fi
-fi
-
 echo "=== LingoStep 24/7 Status (Mac mini M4) ==="
 echo "Runtime root: $RUNTIME_ROOT"
 echo ""
@@ -23,6 +16,7 @@ labels=(
 )
 
 total_rss_kb=0
+has_failed_daemon=0
 printf "%-28s %-8s %-10s %s\n" "SERVICE" "PID" "RSS (MB)" "COMMAND"
 for label in "${labels[@]}"; do
   line="$(launchctl list "$label" 2>/dev/null || true)"
@@ -36,6 +30,9 @@ for label in "${labels[@]}"; do
   else
     status_code="$(printf '%s\n' "$line" | awk -F'= ' '/"LastExitStatus"/{gsub(/;/,"",$2); print $2}')"
     printf "%-28s %-8s %-10s %s\n" "$label" "-" "-" "not running (exit=${status_code:-n/a})"
+    if [ "$label" != "com.lingostep.backup" ] || { [ -n "$status_code" ] && [ "$status_code" != "0" ]; }; then
+      has_failed_daemon=1
+    fi
   fi
 done
 
@@ -60,11 +57,42 @@ echo "$health_json"
 
 echo ""
 echo "Kokoro ONNX (/health):"
-curl -fsS http://127.0.0.1:8880/health 2>/dev/null || echo '{"ok":false}'
+kokoro_json="$(curl -fsS http://127.0.0.1:8880/health 2>/dev/null || echo '{"ok":false}')"
+echo "$kokoro_json"
+
+whisper_ok=0
+if curl -fsS http://127.0.0.1:8881/health >/dev/null 2>&1; then
+  whisper_ok=1
+fi
 echo ""
 
-if echo "$health_json" | grep -q '"oauthConfigured":false'; then
+if [[ "$RUNTIME_ROOT" == /Volumes/* ]] && {
+  [ "$has_failed_daemon" -eq 1 ] ||
+  ! echo "$health_json" | grep -q '"ok":true' ||
+  ! echo "$kokoro_json" | grep -q '"ok":true' ||
+  [ "$whisper_ok" -eq 0 ]
+}; then
+  NODE_REAL="$(realpath "$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node)" 2>/dev/null || echo /opt/homebrew/bin/node)"
+  WHISPER_REAL="$(realpath "$(command -v whisper-server 2>/dev/null || echo /opt/homebrew/bin/whisper-server)" 2>/dev/null || echo /opt/homebrew/bin/whisper-server)"
+  PYTHON_APP_REAL="$(realpath "/opt/homebrew/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/Resources/Python.app" 2>/dev/null || echo /opt/homebrew/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/Resources/Python.app)"
+  echo "macOS TCC Notice: Runtime is on an external volume ($RUNTIME_ROOT)."
+  echo "If LaunchAgents fail with 'Operation not permitted' or exit=78/256,"
+  echo "grant Full Disk Access in System Settings > Privacy & Security > Full Disk Access:"
+  echo "  open \"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles\""
+  echo "Add these exact paths (use Cmd+Shift+G in the file picker):"
+  echo "  - Python.app     : $PYTHON_APP_REAL"
+  echo "  - node           : $NODE_REAL"
+  echo "  - whisper-server : $WHISPER_REAL"
+  echo "  - /bin/bash"
+  echo "  - /usr/bin/sqlite3"
+  echo "Then restart LaunchAgents:"
+  echo "  launchctl kickstart -k gui/$(id -u)/com.lingostep.kokoro-tts"
+  echo "  launchctl kickstart -k gui/$(id -u)/com.lingostep.whisper-stt"
+  echo "  launchctl kickstart -k gui/$(id -u)/com.lingostep.web"
   echo ""
+fi
+
+if echo "$health_json" | grep -q '"oauthConfigured":false'; then
   echo "Reminder: Google OAuth is not configured yet (oauthConfigured=false)."
   echo "  Fill APP_URL, GOOGLE_CLIENT_ID, and GOOGLE_CLIENT_SECRET in:"
   echo "    $RUNTIME_ROOT/.env"

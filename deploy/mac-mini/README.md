@@ -26,11 +26,16 @@ npm run prewarm:tts
 bash deploy/mac-mini/status.sh
 ```
 
-> Nếu macOS TCC chặn `launchd` truy cập ổ ngoài `/Volumes/...`, chạy:
-> ```bash
-> bash deploy/mac-mini/sync-runtime.sh
-> LINGOSTEP_RUNTIME_DIR="$HOME/.local/share/lingostep" bash deploy/mac-mini/install-launchagents.sh
-> ```
+> **Chạy trực tiếp trên ổ ngoài (`/Volumes/...`)**: macOS TCC yêu cầu cấp quyền **Full Disk Access** cho các binary do `launchd` khởi chạy để đọc/ghi dữ liệu trên ổ ngoài:
+> 1. Mở `open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"`
+> 2. Nhấn **+** → **Cmd + Shift + G** và thêm đúng đường dẫn thật:
+>    - `Python.app` (chạy `realpath /opt/homebrew/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/Resources/Python.app`)
+>    - `node` (chạy `realpath "$(command -v node)"`)
+>    - `whisper-server` (chạy `realpath "$(command -v whisper-server)"`)
+>    - `/bin/bash` và `/usr/bin/sqlite3`
+> 3. Reload lại dịch vụ: `launchctl kickstart -k "gui/$(id -u)/com.lingostep.kokoro-tts"` (tương tự cho `whisper-stt` và `web`).
+>
+> *(Tuỳ chọn dự phòng nếu không muốn cấp Full Disk Access cho ổ ngoài: chạy `bash deploy/mac-mini/sync-runtime.sh` rồi `LINGOSTEP_RUNTIME_DIR="$HOME/.local/share/lingostep" bash deploy/mac-mini/install-launchagents.sh`.)*
 
 ## 3. Tạo Google OAuth Credentials (Miễn phí)
 
@@ -74,5 +79,5 @@ Mở `https://english.yourdomain.com`, đăng nhập bằng email Admin và vào
 
 ```bash
 npm run mac:status
-tail -f ~/.local/state/lingostep/logs/*.err.log
+tail -f data/logs/*.err.log
 ```

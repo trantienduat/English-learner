@@ -10,7 +10,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUNTIME_ROOT="${LINGOSTEP_RUNTIME_DIR:-$REPO_ROOT}"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
-LOG_DIR="$HOME/.local/state/lingostep/logs"
+LOG_DIR="${RUNTIME_ROOT}/data/logs"
 BREW_PREFIX="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
 NODE_BIN="$(command -v node)"
 WHISPER_BIN="$(command -v whisper-server || echo "$BREW_PREFIX/bin/whisper-server")"

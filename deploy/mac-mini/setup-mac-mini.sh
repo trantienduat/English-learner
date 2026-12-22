@@ -26,7 +26,7 @@ else
 fi
 
 echo "==> [2/5] Downloading quantized Whisper (q5_1) & Kokoro ONNX INT8 models..."
-mkdir -p "$REPO_ROOT/data/models" "$REPO_ROOT/data/cache/tts" "$HOME/.local/state/lingostep/logs"
+mkdir -p "$REPO_ROOT/data/models" "$REPO_ROOT/data/cache/tts" "$REPO_ROOT/data/logs"
 
 WHISPER_MODEL="$REPO_ROOT/data/models/ggml-base.en-q5_1.bin"
 if [ ! -f "$WHISPER_MODEL" ]; then
