@@ -79,5 +79,5 @@ Mở `https://english.yourdomain.com`, đăng nhập bằng email Admin và vào
 
 ```bash
 npm run mac:status
-tail -f data/logs/*.err.log
+tail -f ~/Library/Logs/LingoStep/*.err.log
 ```
