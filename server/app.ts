@@ -12,6 +12,7 @@ import {
   createGoogleOAuthAuthorizationUrl,
   handleGoogleOAuthCallback,
   isGoogleOAuthConfigured,
+  resolvePreviewSandboxEnabled,
   SESSION_COOKIE_NAME,
   type RequestWithAuth,
 } from './auth.ts';
@@ -235,12 +236,26 @@ export interface CreateAppOptions {
   db?: AppDatabase;
   localTtsUrlOverride?: string;
   localWhisperUrlOverride?: string;
+  previewSandbox?: boolean;
 }
 
 export async function createApp(options: CreateAppOptions = {}) {
   const app = express();
-  const db = options.db || createDatabase(options.dbPath);
-  const auth = createAuthMiddleware(db);
+  const previewSandbox = resolvePreviewSandboxEnabled(
+    options.previewSandbox,
+    options.enableVite
+  );
+  const db =
+    options.db ||
+    (options.dbPath
+      ? createDatabase(options.dbPath)
+      : previewSandbox
+        ? createDatabase(
+            process.env.PREVIEW_DB_PATH ||
+              path.resolve(process.cwd(), 'data', 'preview.db')
+          )
+        : createDatabase());
+  const auth = createAuthMiddleware(db, { previewSandbox });
 
   // Attach db instance for testing & lifecycle hooks
   app.locals.db = db;
@@ -260,6 +275,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     res.json({
       ok: true,
       mode: 'self-hosted-sqlite',
+      previewMode: previewSandbox,
       oauthConfigured: isGoogleOAuthConfigured(),
       sqlite: db.getHealthStats(),
       localAi: {
@@ -292,6 +308,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       res.json({
         authenticated: false,
         oauthConfigured: isGoogleOAuthConfigured(),
+        previewMode: previewSandbox,
         user: null,
       });
       return;
@@ -299,6 +316,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     res.json({
       authenticated: true,
       oauthConfigured: isGoogleOAuthConfigured(),
+      previewMode: previewSandbox,
       user: {
         uid: user.uid,
         email: user.email,

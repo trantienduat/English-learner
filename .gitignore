@@ -10,4 +10,6 @@ coverage/
 /data/
 /dist-server/
 /.venv-kokoro/
+__pycache__/
+*.pyc
 

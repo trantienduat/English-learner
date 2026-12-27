@@ -5,8 +5,22 @@ import { getEnvAllowedMembers, isAdminEmail } from './telemetry.ts';
 
 export const SESSION_COOKIE_NAME = 'lingostep_session';
 export const OAUTH_STATE_NONCE_COOKIE = 'oauth_state_nonce';
+export type PreviewRole = 'admin' | 'member' | 'denied' | 'signed_out';
 const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+export function resolvePreviewSandboxEnabled(
+  explicitOption?: boolean,
+  enableVite?: boolean
+): boolean {
+  // Hard security lock: never allow Preview Sandbox in production
+  if (process.env.NODE_ENV === 'production') return false;
+  if (typeof explicitOption === 'boolean') return explicitOption;
+  const raw = (process.env.PREVIEW_SANDBOX || '').trim().toLowerCase();
+  if (raw === 'false' || raw === '0') return false;
+  if (raw === 'true' || raw === '1') return true;
+  return enableVite !== false && !isGoogleOAuthConfigured();
+}
 
 export interface AuthenticatedUser {
   uid: string;
@@ -420,7 +434,11 @@ export function isAllowedRequestOrigin(req: Request): boolean {
     const allowedOrigins = new Set<string>();
     const envAppUrl = (process.env.APP_URL || '').trim();
     if (envAppUrl) {
-      allowedOrigins.add(new URL(envAppUrl).origin);
+      try {
+        allowedOrigins.add(new URL(envAppUrl).origin);
+      } catch {
+        // Ignore placeholder APP_URL values such as "MY_APP_URL" in preview environments
+      }
     }
     const host = req.headers.host;
     if (host) {
@@ -429,36 +447,105 @@ export function isAllowedRequestOrigin(req: Request): boolean {
       allowedOrigins.add(`http://${host}`);
       allowedOrigins.add(`https://${host}`);
     }
+    const fwdHostRaw = req.headers['x-forwarded-host'];
+    const fwdHost = (Array.isArray(fwdHostRaw) ? fwdHostRaw[0] : fwdHostRaw || '')
+      .split(',')[0]
+      .trim();
+    if (fwdHost) {
+      allowedOrigins.add(`http://${fwdHost}`);
+      allowedOrigins.add(`https://${fwdHost}`);
+    }
     return allowedOrigins.has(reqOrigin);
   } catch {
     return false;
   }
 }
 
-export function createAuthMiddleware(db: AppDatabase) {
+export function createAuthMiddleware(
+  db: AppDatabase,
+  opts: { previewSandbox?: boolean } = {}
+) {
+  const previewSandbox = Boolean(opts.previewSandbox);
+
   function resolveSession(req: RequestWithAuth): AuthenticatedUser | null {
     const rawToken =
       typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
         ? req.cookies[SESSION_COOKIE_NAME]
         : '';
-    if (!rawToken) return null;
+    if (rawToken) {
+      const session = db.getSessionByRawToken(rawToken);
+      if (session) {
+        const access = isEmailAuthorized(db, session.email);
+        req.authSession = session;
+        const authUser: AuthenticatedUser = {
+          uid: session.uid,
+          email: session.email,
+          displayName: session.displayName,
+          photoURL: session.photoURL,
+          role: access.role,
+          isAdmin: access.isAdmin,
+          allowed: access.allowed,
+        };
+        req.authUser = authUser;
+        return authUser;
+      }
+    }
 
-    const session = db.getSessionByRawToken(rawToken);
-    if (!session) return null;
+    if (previewSandbox) {
+      const hdr = String(req.headers['x-preview-role'] || '')
+        .trim()
+        .toLowerCase();
+      const roleChoice: PreviewRole =
+        hdr === 'member' || hdr === 'denied' || hdr === 'signed_out' || hdr === 'admin'
+          ? hdr
+          : 'admin';
 
-    const access = isEmailAuthorized(db, session.email);
-    req.authSession = session;
-    const authUser: AuthenticatedUser = {
-      uid: session.uid,
-      email: session.email,
-      displayName: session.displayName,
-      photoURL: session.photoURL,
-      role: access.role,
-      isAdmin: access.isAdmin,
-      allowed: access.allowed,
-    };
-    req.authUser = authUser;
-    return authUser;
+      if (roleChoice === 'signed_out') return null;
+
+      if (roleChoice === 'denied') {
+        const deniedUser: AuthenticatedUser = {
+          uid: 'preview_denied',
+          email: 'preview.guest@lingostep.local',
+          displayName: 'Khách Preview',
+          photoURL: '',
+          role: 'member',
+          isAdmin: false,
+          allowed: false,
+        };
+        req.authUser = deniedUser;
+        return deniedUser;
+      }
+
+      if (roleChoice === 'member') {
+        const memberUser: AuthenticatedUser = {
+          uid: 'preview_member',
+          email: 'preview.member@lingostep.local',
+          displayName: 'Học viên Preview',
+          photoURL: '',
+          role: 'member',
+          isAdmin: false,
+          allowed: true,
+        };
+        db.getOrCreateUserProfile(memberUser);
+        req.authUser = memberUser;
+        return memberUser;
+      }
+
+      const adminUser: AuthenticatedUser = {
+        uid: 'preview_admin',
+        email: 'preview.admin@lingostep.local',
+        displayName: 'Admin Preview',
+        photoURL: '',
+        role: 'admin',
+        isAdmin: true,
+        allowed: true,
+      };
+      db.getOrCreateUserProfile(adminUser);
+      req.authUser = adminUser;
+      return adminUser;
+    }
+
+    return null;
   }
 
   function requireOriginForMutation(

@@ -7,7 +7,11 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp, hashTextKey, sanitizeText } from '../server/app.ts';
 import { createDatabase, type AppDatabase } from '../server/db.ts';
-import { SESSION_COOKIE_NAME } from '../server/auth.ts';
+import {
+  isAllowedRequestOrigin,
+  resolvePreviewSandboxEnabled,
+  SESSION_COOKIE_NAME,
+} from '../server/auth.ts';
 
 async function startTestServer(options?: {
   localTtsUrlOverride?: string;
@@ -588,5 +592,134 @@ test('sanitizeText and hashTextKey match TTS disk cache lookup deterministically
     if (prevMemEntries === undefined) delete process.env.TTS_MEM_CACHE_ENTRIES;
     else process.env.TTS_MEM_CACHE_ENTRIES = prevMemEntries;
     fs.rmSync(tmpCacheRoot, { recursive: true, force: true });
+  }
+});
+
+test('Preview sandbox auto-authenticates and switches roles via X-Preview-Role', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+  const db = createDatabase(':memory:');
+  const app = await createApp({
+    enableVite: false,
+    db,
+    previewSandbox: true,
+    localTtsUrlOverride: '',
+    localWhisperUrlOverride: '',
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Default (no header) -> preview_admin
+    const adminMeRes = await fetch(`${baseUrl}/api/auth/me`);
+    const adminMe = (await adminMeRes.json()) as {
+      authenticated: boolean;
+      previewMode: boolean;
+      user: { uid: string; isAdmin: boolean; allowed: boolean };
+    };
+    assert.equal(adminMe.authenticated, true);
+    assert.equal(adminMe.previewMode, true);
+    assert.equal(adminMe.user.uid, 'preview_admin');
+    assert.equal(adminMe.user.isAdmin, true);
+    assert.equal(adminMe.user.allowed, true);
+
+    // 2. X-Preview-Role: member -> allowed for learning, 403 on admin endpoint
+    const memberState = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'X-Preview-Role': 'member' },
+    });
+    assert.equal(memberState.status, 200);
+    const memberAdmin = await fetch(`${baseUrl}/api/admin/members`, {
+      headers: { 'X-Preview-Role': 'member' },
+    });
+    assert.equal(memberAdmin.status, 403);
+
+    // 3. X-Preview-Role: denied -> allowed:false & 403 on member state
+    const deniedMe = (await (
+      await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { 'X-Preview-Role': 'denied' },
+      })
+    ).json()) as { authenticated: boolean; user: { allowed: boolean } };
+    assert.equal(deniedMe.authenticated, true);
+    assert.equal(deniedMe.user.allowed, false);
+    const deniedState = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'X-Preview-Role': 'denied' },
+    });
+    assert.equal(deniedState.status, 403);
+
+    // 4. X-Preview-Role: signed_out -> unauthenticated & 401 on member state
+    const signedOutMe = (await (
+      await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { 'X-Preview-Role': 'signed_out' },
+      })
+    ).json()) as { authenticated: boolean; previewMode: boolean; user: null };
+    assert.equal(signedOutMe.authenticated, false);
+    assert.equal(signedOutMe.previewMode, true);
+    assert.equal(signedOutMe.user, null);
+    const signedOutState = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'X-Preview-Role': 'signed_out' },
+    });
+    assert.equal(signedOutState.status, 401);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+    db.close();
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+
+test('resolvePreviewSandboxEnabled is strictly locked OFF in production', () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevFlag = process.env.PREVIEW_SANDBOX;
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.PREVIEW_SANDBOX = 'true';
+    assert.equal(resolvePreviewSandboxEnabled(true, true), false);
+    assert.equal(resolvePreviewSandboxEnabled(undefined, true), false);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevFlag === undefined) delete process.env.PREVIEW_SANDBOX;
+    else process.env.PREVIEW_SANDBOX = prevFlag;
+  }
+});
+
+test('isAllowedRequestOrigin tolerates placeholder APP_URL and forwarded hosts', () => {
+  const prevAppUrl = process.env.APP_URL;
+  try {
+    process.env.APP_URL = 'MY_APP_URL';
+    const allowedLocal = isAllowedRequestOrigin({
+      headers: {
+        origin: 'http://localhost:3000',
+        host: 'localhost:3000',
+      },
+      secure: false,
+    } as unknown as Parameters<typeof isAllowedRequestOrigin>[0]);
+    assert.equal(allowedLocal, true);
+
+    const allowedFwd = isAllowedRequestOrigin({
+      headers: {
+        origin: 'https://preview.run.app',
+        host: '127.0.0.1:3000',
+        'x-forwarded-host': 'preview.run.app, internal',
+      },
+      secure: true,
+    } as unknown as Parameters<typeof isAllowedRequestOrigin>[0]);
+    assert.equal(allowedFwd, true);
+
+    const deniedCross = isAllowedRequestOrigin({
+      headers: {
+        origin: 'https://evil.example',
+        host: 'localhost:3000',
+      },
+      secure: false,
+    } as unknown as Parameters<typeof isAllowedRequestOrigin>[0]);
+    assert.equal(deniedCross, false);
+  } finally {
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
   }
 });

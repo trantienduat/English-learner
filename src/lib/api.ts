@@ -8,10 +8,42 @@ export interface AppUser {
   allowed: boolean;
 }
 
+export type PreviewRole = 'admin' | 'member' | 'denied' | 'signed_out';
+
 export interface AuthMeResponse {
   authenticated: boolean;
   oauthConfigured: boolean;
+  previewMode?: boolean;
   user: AppUser | null;
+}
+
+const PREVIEW_ROLE_STORAGE_KEY = 'lingostep_preview_role_v1';
+
+export function getStoredPreviewRole(): PreviewRole {
+  if (typeof window === 'undefined') return 'admin';
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_ROLE_STORAGE_KEY);
+    if (
+      raw === 'admin' ||
+      raw === 'member' ||
+      raw === 'denied' ||
+      raw === 'signed_out'
+    ) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors inside restricted iframes
+  }
+  return 'admin';
+}
+
+export function setStoredPreviewRole(role: PreviewRole): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PREVIEW_ROLE_STORAGE_KEY, role);
+  } catch {
+    // Ignore storage errors inside restricted iframes
+  }
 }
 
 export class ApiError extends Error {
@@ -30,6 +62,9 @@ export async function apiRequest<T>(
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (typeof window !== 'undefined' && !headers.has('X-Preview-Role')) {
+    headers.set('X-Preview-Role', getStoredPreviewRole());
   }
 
   const res = await fetch(path, {

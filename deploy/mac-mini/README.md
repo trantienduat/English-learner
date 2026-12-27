@@ -86,7 +86,18 @@ Hội bạn **không cần cài Tailscale**, mở thẳng URL `https://<mac-mini
 
 Mở `https://english.yourdomain.com`, đăng nhập bằng email Admin và vào **Admin → Thành viên được phép** để thêm email hội bạn.
 
-## 5. Kiểm tra & xem log
+## 5. Quy trình Dev trên Google AI Studio (`dev`) → Deploy Mac mini M4 (`main`)
+
+- **`dev`**: Branch dùng cho **Google AI Studio Build Mode** (Two-Way GitHub Sync). Khi `NODE_ENV !== "production"` và chưa có Google OAuth, app tự bật **Preview Sandbox** với thanh chuyển vai trò (`Admin` / `Học viên` / `Chưa duyệt` / `Màn hình khóa`) và database tách biệt `data/preview.db`.
+- **`main`**: Branch chạy thật 24/7 trên Mac mini M4 (`NODE_ENV="production"`, khóa cứng tắt Preview Sandbox).
+- **Chạy thử Preview ngay trên máy**: `npm run dev:preview` (`http://127.0.0.1:3001`).
+- **Deploy tính năng mới từ `origin/dev` lên Mac mini M4 (1 lệnh)**:
+  ```bash
+  npm run mac:deploy
+  ```
+  Script tự backup SQLite → merge `origin/dev` vào `main` → kiểm tra `src/data/` + `npm run verify` + `build:server` (tự rollback nếu lỗi) → pre-warm audio TTS mới → push `main` → reload `com.lingostep.web`.
+
+## 6. Kiểm tra & xem log
 
 ```bash
 npm run mac:status

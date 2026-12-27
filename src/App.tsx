@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { GrammarView } from './components/GrammarView';
 import { GroupsView } from './components/GroupsView';
 import { LessonPlayer } from './components/LessonPlayer';
+import { PreviewSandboxBar } from './components/PreviewSandboxBar';
 import { ReadingView } from './components/ReadingView';
 import { RoadmapView } from './components/RoadmapView';
 import { TopBar, type NavSection } from './components/TopBar';
@@ -86,11 +87,17 @@ function MainApp() {
     : undefined;
 
   if (accessStatus !== 'allowed') {
-    return <AccessGate />;
+    return (
+      <>
+        <PreviewSandboxBar />
+        <AccessGate />
+      </>
+    );
   }
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      <PreviewSandboxBar />
       <TopBar
         activeSection={activeSection}
         onSelectSection={handleSelectSection}

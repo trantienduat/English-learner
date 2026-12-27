@@ -13,9 +13,12 @@ import type {
 } from '../data/curriculum';
 import {
   apiRequest,
+  getStoredPreviewRole,
   openGoogleOAuthPopup,
+  setStoredPreviewRole,
   type AppUser,
   type AuthMeResponse,
+  type PreviewRole,
 } from '../lib/api';
 import { trackTelemetry } from '../lib/telemetry';
 
@@ -140,6 +143,9 @@ interface LearningContextValue {
   user: AppUser | null;
   authReady: boolean;
   oauthConfigured: boolean;
+  previewMode: boolean;
+  previewRole: PreviewRole;
+  switchPreviewRole: (role: PreviewRole) => Promise<void>;
   accessStatus: AccessStatus;
   recheckAccess: () => Promise<void>;
   isSyncing: boolean;
@@ -213,6 +219,10 @@ export function LearningProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AppUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [oauthConfigured, setOauthConfigured] = useState(true);
+  const [previewMode, setPreviewMode] = useState(false);
+  const [previewRole, setPreviewRole] = useState<PreviewRole>(() =>
+    getStoredPreviewRole()
+  );
   const [accessStatus, setAccessStatus] = useState<AccessStatus>('checking');
   const [isSyncing, setIsSyncing] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -300,6 +310,7 @@ export function LearningProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await apiRequest<AuthMeResponse>('/api/auth/me');
       setOauthConfigured(res.oauthConfigured);
+      setPreviewMode(Boolean(res.previewMode));
       setAuthReady(true);
 
       if (!res.authenticated || !res.user) {
@@ -371,8 +382,23 @@ export function LearningProvider({ children }: { children: React.ReactNode }) {
     await fetchAuthStatus();
   }, [fetchAuthStatus]);
 
+  const switchPreviewRole = useCallback(
+    async (role: PreviewRole) => {
+      setStoredPreviewRole(role);
+      setPreviewRole(role);
+      setAuthError(null);
+      setAccessStatus('checking');
+      await fetchAuthStatus();
+    },
+    [fetchAuthStatus]
+  );
+
   const handleSignOut = useCallback(async () => {
     setAuthError(null);
+    if (previewMode) {
+      setStoredPreviewRole('signed_out');
+      setPreviewRole('signed_out');
+    }
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -381,7 +407,7 @@ export function LearningProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setAccessStatus('unauthenticated');
     resetLearnerData();
-  }, [resetLearnerData]);
+  }, [previewMode, resetLearnerData]);
 
   const setSelectedLevel = useCallback(
     (level: LearningLevel) => {
@@ -767,6 +793,9 @@ export function LearningProvider({ children }: { children: React.ReactNode }) {
         user,
         authReady,
         oauthConfigured,
+        previewMode,
+        previewRole,
+        switchPreviewRole,
         accessStatus,
         recheckAccess,
         isSyncing,

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:preview": "NODE_ENV=development PREVIEW_SANDBOX=true tsx server.ts --port 3001",
     "start": "node server.ts",
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=dist-server/server.mjs",
@@ -15,6 +16,7 @@
     "test": "tsx --test tests/*.test.ts",
     "prewarm:tts": "tsx deploy/mac-mini/prewarm-tts-cache.ts",
     "mac:status": "bash deploy/mac-mini/status.sh",
+    "mac:deploy": "bash deploy/mac-mini/deploy-prod.sh",
     "verify": "npm run lint && npm test && npm run build"
   },
   "dependencies": {

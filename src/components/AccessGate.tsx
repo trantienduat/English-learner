@@ -33,6 +33,8 @@ export function AccessGate() {
   const {
     user,
     oauthConfigured,
+    previewMode,
+    switchPreviewRole,
     accessStatus,
     authError,
     handleGoogleSignIn,
@@ -165,16 +167,42 @@ export function AccessGate() {
           </p>
         </div>
 
-        {!oauthConfigured && (
-          <div
-            role="alert"
-            className="bg-amber-50 border border-amber-200 text-amber-950 rounded-xl px-4 py-3 text-xs leading-relaxed"
-          >
-            Máy chủ chưa cấu hình{' '}
-            <code className="font-mono font-semibold">GOOGLE_CLIENT_ID</code> và{' '}
-            <code className="font-mono font-semibold">GOOGLE_CLIENT_SECRET</code>.
-            Quản trị viên vui lòng thiết lập trong biến môi trường để bật đăng
-            nhập Google.
+        {previewMode ? (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-950 rounded-xl px-4 py-3 text-xs leading-relaxed">
+            Đang ở chế độ <strong>Preview Sandbox (AI Studio / Dev)</strong>. Bạn
+            có thể vào thẳng app bằng vai trò thử nghiệm mà không cần Google OAuth.
+          </div>
+        ) : (
+          !oauthConfigured && (
+            <div
+              role="alert"
+              className="bg-amber-50 border border-amber-200 text-amber-950 rounded-xl px-4 py-3 text-xs leading-relaxed"
+            >
+              Máy chủ chưa cấu hình{' '}
+              <code className="font-mono font-semibold">GOOGLE_CLIENT_ID</code> và{' '}
+              <code className="font-mono font-semibold">GOOGLE_CLIENT_SECRET</code>.
+              Quản trị viên vui lòng thiết lập trong biến môi trường để bật đăng
+              nhập Google.
+            </div>
+          )
+        )}
+
+        {previewMode && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => void switchPreviewRole('admin')}
+              className="px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors cursor-pointer"
+            >
+              Vào nhanh Preview (Admin)
+            </button>
+            <button
+              type="button"
+              onClick={() => void switchPreviewRole('member')}
+              className="px-4 py-2.5 text-sm font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
+            >
+              Vào nhanh Preview (Học viên)
+            </button>
           </div>
         )}
 
