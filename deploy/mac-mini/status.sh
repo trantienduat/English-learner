@@ -60,6 +60,12 @@ echo "Kokoro ONNX (/health):"
 kokoro_json="$(curl -fsS http://127.0.0.1:8880/health 2>/dev/null || echo '{"ok":false}')"
 echo "$kokoro_json"
 
+if [ -x /usr/local/bin/tailscale ] || command -v tailscale >/dev/null 2>&1; then
+  echo ""
+  echo "Public HTTPS (Tailscale Funnel):"
+  /usr/local/bin/tailscale funnel status 2>/dev/null || tailscale funnel status 2>/dev/null || echo "not configured"
+fi
+
 whisper_ok=0
 if curl -fsS http://127.0.0.1:8881/health >/dev/null 2>&1; then
   whisper_ok=1

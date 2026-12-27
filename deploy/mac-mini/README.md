@@ -62,7 +62,18 @@ ADMIN_EMAIL="trantienduat98@gmail.com,trantienduat98extra@gmail.com"
 launchctl kickstart -k "gui/$(id -u)/com.lingostep.web"
 ```
 
-## 4. Mở tên miền HTTPS bằng Cloudflare Tunnel
+## 4. Mở tên miền HTTPS công khai
+
+### Cách A (0đ, không cần mua domain): Tailscale Funnel
+
+```bash
+tailscale funnel --bg --yes http://127.0.0.1:3000
+tailscale funnel status
+```
+
+Hội bạn **không cần cài Tailscale**, mở thẳng URL `https://<mac-mini>.<tailnet>.ts.net` để học, đăng nhập Google và bật Micro.
+
+### Cách B (tên miền riêng đã trỏ DNS): Cloudflare Tunnel
 
 1. Vào [Cloudflare Zero Trust Dashboard](https://one.dash.cloudflare.com) → **Networks → Tunnels → Create a tunnel**.
 2. Cài dịch vụ `cloudflared` (đã có sẵn `/opt/homebrew/bin/cloudflared`):
