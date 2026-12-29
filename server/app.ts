@@ -23,7 +23,7 @@ import {
   getLocalWhisperBaseUrl,
   probeServiceHealth,
   synthesizeWithLocalKokoro,
-  transcribeWithLocalWhisper,
+  transcribeWithLocalWhisperDetailed,
   type PronunciationEvaluation,
 } from './localAi.ts';
 import {
@@ -744,17 +744,8 @@ export async function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
-      // 1. Pattern cache hit ($0, 0ms)
-      if (clientTranscript) {
-        const patternHit = lookupPronPatternCache(targetText, clientTranscript);
-        if (patternHit) {
-          recordPronunciationServerMetric('cache', Date.now() - startMs);
-          res.json({ ...patternHit, source: 'cache' });
-          return;
-        }
-      }
-
-      // 2. Local Whisper.cpp server on Mac mini M4
+      // Always transcribe & acoustically score the actual audio waveform via local Whisper.cpp
+      // (never short-circuit via text-only pattern cache, which hides sloppy/wrong speech)
       const localWhisperBase =
         options.localWhisperUrlOverride ?? getLocalWhisperBaseUrl();
       if (!localWhisperBase) {
@@ -768,14 +759,19 @@ export async function createApp(options: CreateAppOptions = {}) {
       }
 
       try {
-        const transcript = await transcribeWithLocalWhisper(
+        const whisperResult = await transcribeWithLocalWhisperDetailed(
           audioBase64,
           mimeType,
           localWhisperBase
         );
         const evaluation = evaluateTranscriptAgainstTarget(
           targetText,
-          transcript
+          whisperResult.text,
+          {
+            words: whisperResult.words,
+            noSpeechProb: whisperResult.noSpeechProb,
+            avgLogprob: whisperResult.avgLogprob,
+          }
         );
 
         if (clientTranscript) {

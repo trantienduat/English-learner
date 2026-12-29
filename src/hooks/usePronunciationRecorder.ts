@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   evaluatePronunciationLocally,
-  getRemainingDeepChecks,
   isAudioLikelySilent,
   isMicrophoneRecordingSupported,
   isServerPronInCooldown,
-  lookupClientPatternCache,
   pickRecorderMimeType,
   scorePronunciationAudio,
   type PronunciationScoreResult,
@@ -68,7 +66,7 @@ export function usePronunciationRecorder({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const browserTranscriptRef = useRef('');
-  const browserConfidenceRef = useRef(0.88);
+  const browserConfidenceRef = useRef(0.78);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const autoStopRef = useRef<number | null>(null);
@@ -207,7 +205,7 @@ export function usePronunciationRecorder({
     setResult(null);
     revokeRecordingUrl();
     browserTranscriptRef.current = '';
-    browserConfidenceRef.current = 0.88;
+    browserConfidenceRef.current = 0.78;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -221,21 +219,23 @@ export function usePronunciationRecorder({
       chunksRef.current = [];
       recorderRef.current = recorder;
 
-      // Run zero-cost browser SpeechRecognition in parallel for Smart Routing
+      // Run browser SpeechRecognition in parallel ONLY as an offline fallback when Whisper is unavailable
       const RecCtor = getSpeechRecognitionCtor();
       if (RecCtor) {
         try {
           const rec = new RecCtor();
           rec.lang = 'en-US';
           rec.continuous = true;
-          rec.interimResults = true;
+          rec.interimResults = false;
           rec.maxAlternatives = 1;
           rec.onresult = (event) => {
             const parts: string[] = [];
             let confSum = 0;
             let confCount = 0;
             for (let i = 0; i < event.results.length; i++) {
-              const alt = event.results[i]?.[0];
+              const resItem = event.results[i];
+              if (resItem?.isFinal === false) continue;
+              const alt = resItem?.[0];
               if (alt?.transcript) {
                 parts.push(alt.transcript.trim());
                 if (typeof alt.confidence === 'number' && alt.confidence > 0) {
@@ -244,13 +244,9 @@ export function usePronunciationRecorder({
                 }
               }
             }
-            const combined = parts.join(' ').trim();
-            if (combined) {
-              browserTranscriptRef.current = combined;
-              if (confCount > 0) {
-                browserConfidenceRef.current = confSum / confCount;
-              }
-            }
+            browserTranscriptRef.current = parts.join(' ').trim();
+            browserConfidenceRef.current =
+              confCount > 0 ? confSum / confCount : 0.78;
           };
           rec.onerror = () => {
             // Silent fallback to server/local audio path
@@ -295,49 +291,18 @@ export function usePronunciationRecorder({
         const confidence = browserConfidenceRef.current;
 
         try {
-          // 1. Zero-cost silence filter (avoid sending silent clips to server)
-          if (!transcript) {
-            const silent = await isAudioLikelySilent(audioBlob);
-            if (silent) {
-              const silentRes = evaluatePronunciationLocally(target, '', 0);
-              trackTelemetry('pronunciation_local');
-              setResult(silentRes);
-              onScoredRef.current?.(silentRes);
-              return;
-            }
+          // 1. Always check actual audio silence first (never trust browser transcript alone)
+          const silent = await isAudioLikelySilent(audioBlob);
+          if (silent) {
+            const silentRes = evaluatePronunciationLocally(target, '', 0);
+            trackTelemetry('pronunciation_local');
+            setResult(silentRes);
+            onScoredRef.current?.(silentRes);
+            return;
           }
 
-          // 2. Smart Routing when browser captured a transcript
-          if (transcript) {
-            // 2a. Client error-pattern cache hit (0ms, 0 API)
-            const cachedHit = lookupClientPatternCache(target, transcript);
-            if (cachedHit) {
-              trackTelemetry('pronunciation_client_cache');
-              setResult(cachedHit);
-              onScoredRef.current?.(cachedHit);
-              return;
-            }
-
-            // 2b. Zero-cost local phonetic evaluation
-            const localEval = evaluatePronunciationLocally(
-              target,
-              transcript,
-              confidence
-            );
-
-            // Already clear & accurate (>=90) OR quota/cooldown active -> return instant 0-cost result!
-            if (
-              localEval.score >= 90 ||
-              getRemainingDeepChecks() <= 0 ||
-              isServerPronInCooldown()
-            ) {
-              trackTelemetry('pronunciation_local');
-              setResult(localEval);
-              onScoredRef.current?.(localEval);
-              return;
-            }
-
-            // Ambiguous reading (<90) with quota available -> server checks shared pattern cache first, else deep-scores
+          // 2. Always prefer real acoustic Whisper.cpp scoring on Mac mini M4 ($0, unlimited)
+          if (!isServerPronInCooldown()) {
             try {
               const deepRes = await scorePronunciationAudio(
                 audioBlob,
@@ -348,24 +313,25 @@ export function usePronunciationRecorder({
               onScoredRef.current?.(deepRes);
               return;
             } catch {
-              // Seamless fallback to local phonetic result on quota/network error
-              trackTelemetry('pronunciation_local');
-              setResult(localEval);
-              onScoredRef.current?.(localEval);
-              return;
+              // Fall through to browser SpeechRecognition fallback when Whisper is offline (e.g. AI Studio Preview)
             }
           }
 
-          // 3. No browser transcript (e.g. Firefox or noisy environment) -> use server deep check if available
-          if (getRemainingDeepChecks() > 0 && !isServerPronInCooldown()) {
-            const deepRes = await scorePronunciationAudio(audioBlob, target);
-            setResult(deepRes);
-            onScoredRef.current?.(deepRes);
+          // 3. Offline / AI Studio Preview fallback using finalized browser transcript
+          if (transcript) {
+            const localEval = evaluatePronunciationLocally(
+              target,
+              transcript,
+              confidence
+            );
+            trackTelemetry('pronunciation_local');
+            setResult(localEval);
+            onScoredRef.current?.(localEval);
             return;
           }
 
           setError(
-            'Chấm AI sâu đang tạm nghỉ vì hết hạn mức. Bạn vẫn bấm "Nghe lại giọng bạn" để tự so sánh hoặc mở bằng Chrome/Edge để chấm nhanh 0đ không giới hạn nhé.'
+            'Dịch vụ chấm điểm Whisper nội bộ đang tạm bận. Bạn hãy thử lại sau ít giây hoặc mở bằng Chrome/Edge để dùng dự phòng trên trình duyệt nhé.'
           );
         } catch (err) {
           const msg =

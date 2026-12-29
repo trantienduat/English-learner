@@ -3,18 +3,27 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import {
+  evaluatePronunciationStrict,
+  type EvaluationOptions,
+  type SpokenTokenWithConfidence,
+  type WordPronunciationFeedback,
+} from '../src/lib/pronunciationMatcher.ts';
 
-export interface WordPronunciationFeedback {
-  word: string;
-  status: 'correct' | 'close' | 'missed';
-  noteVi?: string;
-}
+export type { SpokenTokenWithConfidence, WordPronunciationFeedback };
 
 export interface PronunciationEvaluation {
   score: number;
   transcript: string;
   feedbackVi: string;
   words: WordPronunciationFeedback[];
+}
+
+export interface WhisperTranscriptionResult {
+  text: string;
+  words?: SpokenTokenWithConfidence[];
+  noSpeechProb?: number;
+  avgLogprob?: number;
 }
 
 export function getLocalTtsBaseUrl(): string {
@@ -25,160 +34,16 @@ export function getLocalWhisperBaseUrl(): string {
   return (process.env.LOCAL_WHISPER_URL || '').trim().replace(/\/$/, '');
 }
 
-function cleanWordToken(word: string): string {
-  return word.toLowerCase().replace(/[^a-z0-9']/g, '');
-}
-
-function normalizeTextTokens(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9'\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-}
-
-function phoneticSkeleton(word: string): string {
-  return cleanWordToken(word)
-    .replace(/ph/g, 'f')
-    .replace(/ck/g, 'k')
-    .replace(/c(?=[eiy])/g, 's')
-    .replace(/c/g, 'k')
-    .replace(/th/g, 't')
-    .replace(/sh/g, 's')
-    .replace(/z/g, 's')
-    .replace(/([a-z])\1+/g, '$1');
-}
-
-function levenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
-      prev = temp;
-    }
-  }
-  return dp[n];
-}
-
-function buildWordTipVi(word: string): string {
-  const clean = cleanWordToken(word);
-  if (clean.includes('th')) {
-    return 'Đặt nhẹ đầu lưỡi giữa hai răng khi đọc âm "th".';
-  }
-  if (/[stdkpg]$/.test(clean)) {
-    return `Bật rõ âm cuối "${clean.slice(-1)}" ở cuối từ.`;
-  }
-  if (/^[rl]/.test(clean)) {
-    return `Chú ý phân biệt rõ âm đầu "${clean[0]}" khi phát âm.`;
-  }
-  return 'Nghe chậm lại mẫu rồi đọc rõ từng âm tiết.';
-}
-
 /**
- * Deterministic phonetic pronunciation evaluator pairing local Whisper transcript
- * with word-level Vietnamese coaching feedback ($0, zero LLM tokens).
+ * Deterministic sequence-aligned & acoustically weighted pronunciation evaluator
+ * pairing local Whisper transcript/probabilities with Vietnamese coaching feedback.
  */
 export function evaluateTranscriptAgainstTarget(
   targetText: string,
-  spokenTranscript: string
+  spokenTranscript: string,
+  options?: EvaluationOptions
 ): PronunciationEvaluation {
-  const displayTokens = targetText.trim().split(/\s+/).filter(Boolean);
-  const cleanedTranscript = spokenTranscript
-    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const spokenTokens = normalizeTextTokens(cleanedTranscript);
-
-  if (spokenTokens.length === 0) {
-    return {
-      score: 0,
-      transcript: '',
-      feedbackVi:
-        'Chưa nghe rõ giọng đọc. Bạn hãy để micro gần hơn và đọc to rõ nhé.',
-      words: displayTokens.map((w) => ({ word: w, status: 'missed' })),
-    };
-  }
-
-  let totalWeight = 0;
-  const words: WordPronunciationFeedback[] = displayTokens.map((raw) => {
-    const targetClean = cleanWordToken(raw);
-    if (!targetClean) {
-      totalWeight += 1;
-      return { word: raw, status: 'correct' };
-    }
-
-    if (spokenTokens.includes(targetClean)) {
-      totalWeight += 1;
-      return { word: raw, status: 'correct' };
-    }
-
-    const targetPhon = phoneticSkeleton(targetClean);
-    let bestClose = false;
-    for (const sp of spokenTokens) {
-      const spPhon = phoneticSkeleton(sp);
-      const maxDist = targetClean.length <= 4 ? 1 : 2;
-      if (
-        spPhon === targetPhon ||
-        levenshtein(targetClean, sp) <= maxDist ||
-        levenshtein(targetPhon, spPhon) <= 1
-      ) {
-        bestClose = true;
-        break;
-      }
-    }
-
-    if (bestClose) {
-      totalWeight += 0.65;
-      return {
-        word: raw,
-        status: 'close',
-        noteVi: buildWordTipVi(raw),
-      };
-    }
-
-    return {
-      word: raw,
-      status: 'missed',
-      noteVi: buildWordTipVi(raw),
-    };
-  });
-
-  const baseRatio = totalWeight / Math.max(1, displayTokens.length);
-  const score = Math.max(0, Math.min(100, Math.round(baseRatio * 100)));
-
-  const weakWords = words
-    .filter((w) => w.status !== 'correct')
-    .map((w) => w.word);
-
-  let feedbackVi = '';
-  if (score >= 90) {
-    feedbackVi = 'Phát âm rất rõ ràng và tự nhiên! Giữ vững phong độ nhé.';
-  } else if (score >= 70) {
-    feedbackVi = weakWords.length
-      ? `Đọc khá tốt rồi! Chú ý bật rõ hơn từ: ${weakWords.slice(0, 3).join(', ')}.`
-      : 'Đọc khá rõ ràng! Nghe mẫu một lần nữa để trôi chảy hơn nhé.';
-  } else {
-    feedbackVi = weakWords.length
-      ? `Hãy bấm "Nghe chậm" rồi luyện lại các từ: ${weakWords.slice(0, 3).join(', ')}.`
-      : 'Chưa khớp lắm với câu mẫu. Bấm "Nghe chậm" rồi đọc theo từng cụm nhé.';
-  }
-
-  return {
-    score,
-    transcript: cleanedTranscript,
-    feedbackVi,
-    words,
-  };
+  return evaluatePronunciationStrict(targetText, spokenTranscript, options);
 }
 
 /**
@@ -324,14 +189,68 @@ function cleanupFiles(...files: string[]) {
   }
 }
 
+interface WhisperVerboseWord {
+  word?: string;
+  probability?: number;
+}
+
+interface WhisperVerboseSegment {
+  text?: string;
+  no_speech_prob?: number;
+  avg_logprob?: number;
+  words?: WhisperVerboseWord[];
+}
+
+interface WhisperVerboseResponse {
+  text?: string;
+  segments?: WhisperVerboseSegment[];
+}
+
+function mergeSegmentWords(rawWords: WhisperVerboseWord[]): SpokenTokenWithConfidence[] {
+  const merged: Array<{ text: string; probs: number[] }> = [];
+  for (const entry of rawWords) {
+    const raw = typeof entry.word === 'string' ? entry.word : '';
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const prob =
+      typeof entry.probability === 'number' && Number.isFinite(entry.probability)
+        ? entry.probability
+        : undefined;
+    // Pure punctuation tokens attach nothing to spoken word list
+    if (/^[.,!?;:"“”‘’()[\]{}-]+$/.test(trimmed)) {
+      if (merged.length > 0 && (trimmed === '.' || trimmed === ':' || trimmed === '-')) {
+        merged[merged.length - 1].text += trimmed;
+      }
+      continue;
+    }
+    const startsNewWord = /^\s/.test(raw) || merged.length === 0;
+    if (startsNewWord) {
+      merged.push({ text: trimmed, probs: prob !== undefined ? [prob] : [] });
+    } else {
+      const prev = merged[merged.length - 1];
+      prev.text += trimmed;
+      if (prob !== undefined) prev.probs.push(prob);
+    }
+  }
+  return merged.map((m) => ({
+    token: m.text,
+    probability:
+      m.probs.length > 0
+        ? m.probs.reduce((a, b) => a + b, 0) / m.probs.length
+        : undefined,
+  }));
+}
+
 /**
  * Transcribes recorded learner audio using local whisper.cpp HTTP server (CoreML/Metal on Mac mini M4).
+ * Requests verbose_json to preserve word-level acoustic probabilities and silence indicators.
  */
-export async function transcribeWithLocalWhisper(
+export async function transcribeWithLocalWhisperDetailed(
   audioBase64: string,
   mimeType: string,
   baseUrlOverride?: string
-): Promise<string> {
+): Promise<WhisperTranscriptionResult> {
   const baseUrl = (baseUrlOverride ?? getLocalWhisperBaseUrl()).replace(/\/$/, '');
   if (!baseUrl) {
     throw new Error('LOCAL_WHISPER_UNCONFIGURED');
@@ -347,7 +266,7 @@ export async function transcribeWithLocalWhisper(
   const wavBytes = Uint8Array.from(wavBuffer);
   form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'speech.wav');
   form.append('temperature', '0.0');
-  form.append('response_format', 'json');
+  form.append('response_format', 'verbose_json');
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
@@ -360,11 +279,86 @@ export async function transcribeWithLocalWhisper(
     if (!res.ok) {
       throw new Error(`Local Whisper HTTP ${res.status}`);
     }
-    const json = (await res.json()) as { text?: string };
-    return String(json.text || '').trim();
+    const json = (await res.json()) as WhisperVerboseResponse;
+    if (!Array.isArray(json.segments) || json.segments.length === 0) {
+      return { text: String(json.text || '').trim() };
+    }
+
+    const validSegments = json.segments.filter((seg) => {
+      const nsp = typeof seg.no_speech_prob === 'number' ? seg.no_speech_prob : 0;
+      const alp = typeof seg.avg_logprob === 'number' ? seg.avg_logprob : 0;
+      if (nsp > 0.80) return false;
+      if (nsp > 0.65 && alp < -0.80) return false;
+      return true;
+    });
+
+    if (validSegments.length === 0) {
+      const worstNsp = Math.max(
+        ...json.segments.map((s) =>
+          typeof s.no_speech_prob === 'number' ? s.no_speech_prob : 0
+        )
+      );
+      const worstAlp = Math.min(
+        ...json.segments.map((s) =>
+          typeof s.avg_logprob === 'number' ? s.avg_logprob : 0
+        )
+      );
+      return {
+        text: '',
+        words: [],
+        noSpeechProb: worstNsp,
+        avgLogprob: worstAlp,
+      };
+    }
+
+    const text = validSegments
+      .map((s) => String(s.text || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+
+    const collectedWords: WhisperVerboseWord[] = [];
+    for (const seg of validSegments) {
+      if (Array.isArray(seg.words)) {
+        collectedWords.push(...seg.words);
+      }
+    }
+
+    const mergedWords =
+      collectedWords.length > 0 ? mergeSegmentWords(collectedWords) : undefined;
+    const avgNoSpeech =
+      validSegments.reduce(
+        (acc, s) => acc + (typeof s.no_speech_prob === 'number' ? s.no_speech_prob : 0),
+        0
+      ) / validSegments.length;
+    const avgLogprob =
+      validSegments.reduce(
+        (acc, s) => acc + (typeof s.avg_logprob === 'number' ? s.avg_logprob : 0),
+        0
+      ) / validSegments.length;
+
+    return {
+      text: text || String(json.text || '').trim(),
+      words: mergedWords,
+      noSpeechProb: avgNoSpeech,
+      avgLogprob,
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function transcribeWithLocalWhisper(
+  audioBase64: string,
+  mimeType: string,
+  baseUrlOverride?: string
+): Promise<string> {
+  const result = await transcribeWithLocalWhisperDetailed(
+    audioBase64,
+    mimeType,
+    baseUrlOverride
+  );
+  return result.text;
 }
 
 export async function probeServiceHealth(baseUrl: string): Promise<'active' | 'offline' | 'unconfigured'> {

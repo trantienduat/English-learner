@@ -490,7 +490,7 @@ test('Local Kokoro TTS & Whisper STT integrations work with caching and graceful
     assert.equal(pronJson.source, 'deep');
     assert.equal(whisperCalls, 1);
 
-    // 5. Repeat identical target+transcript -> pattern cache hit (0 Whisper calls)
+    // 5. Repeat identical target+transcript -> STILL calls Whisper (no stale audio-blind text cache)
     const pron2 = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
       method: 'POST',
       headers: {
@@ -507,8 +507,8 @@ test('Local Kokoro TTS & Whisper STT integrations work with caching and graceful
     });
     assert.equal(pron2.status, 200);
     const pron2Json = (await pron2.json()) as { source: string };
-    assert.equal(pron2Json.source, 'cache');
-    assert.equal(whisperCalls, 1);
+    assert.equal(pron2Json.source, 'deep');
+    assert.equal(whisperCalls, 2);
   } finally {
     await srv.close();
     kokoroMock.close();
@@ -721,5 +721,107 @@ test('isAllowedRequestOrigin tolerates placeholder APP_URL and forwarded hosts',
   } finally {
     if (prevAppUrl === undefined) delete process.env.APP_URL;
     else process.env.APP_URL = prevAppUrl;
+  }
+});
+
+test('Whisper verbose_json rejects noise hallucinations and downgrades low-probability words', async () => {
+  let mode: 'low_prob' | 'hallucination' = 'low_prob';
+  const whisperMock = http.createServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (mode === 'low_prob') {
+      res.end(
+        JSON.stringify({
+          text: ' Hello',
+          segments: [
+            {
+              text: ' Hello',
+              no_speech_prob: 0.05,
+              avg_logprob: -0.35,
+              words: [{ word: ' Hello', probability: 0.32 }],
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        text: ' Thank you.',
+        segments: [
+          {
+            text: ' Thank you.',
+            no_speech_prob: 0.86,
+            avg_logprob: -1.15,
+            words: [
+              { word: ' Thank', probability: 0.2 },
+              { word: ' you.', probability: 0.2 },
+            ],
+          },
+        ],
+      })
+    );
+  });
+  await new Promise<void>((resolve) =>
+    whisperMock.listen(0, '127.0.0.1', resolve)
+  );
+  const wAddr = whisperMock.address() as AddressInfo;
+  const srv = await startTestServer({
+    localWhisperUrlOverride: `http://127.0.0.1:${wAddr.port}`,
+  });
+
+  try {
+    const adminCookie = makeSessionCookie(srv.db, {
+      uid: 'g_admin_verbose',
+      email: 'trantienduat98@gmail.com',
+      displayName: 'Admin',
+      role: 'admin',
+    });
+    const fakeWavB64 = makeFakeWav('verbose-sample').toString('base64');
+
+    const resLow = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        targetText: 'Hello',
+        mimeType: 'audio/wav',
+        audioBase64: fakeWavB64,
+      }),
+    });
+    assert.equal(resLow.status, 200);
+    const lowJson = (await resLow.json()) as {
+      score: number;
+      words: Array<{ status: string }>;
+    };
+    assert.equal(lowJson.words[0].status, 'close');
+    assert.ok(lowJson.score < 70, `Expected <70 for low prob, got ${lowJson.score}`);
+
+    mode = 'hallucination';
+    const resNoise = await fetch(`${srv.baseUrl}/api/pronunciation-score`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        Origin: srv.baseUrl,
+      },
+      body: JSON.stringify({
+        targetText: 'Thank you',
+        mimeType: 'audio/wav',
+        audioBase64: fakeWavB64,
+      }),
+    });
+    assert.equal(resNoise.status, 200);
+    const noiseJson = (await resNoise.json()) as {
+      score: number;
+      transcript: string;
+    };
+    assert.equal(noiseJson.score, 0);
+    assert.equal(noiseJson.transcript, '');
+  } finally {
+    await srv.close();
+    whisperMock.close();
   }
 });
